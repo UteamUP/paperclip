@@ -818,6 +818,65 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     });
   });
 
+  it("honors exhausted board recovery until a blocker actually resolves again", async () => {
+    const { companyId, agentId, blockedIssueId, blockerIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const priorCompletion = new Date(Date.now() - 120_000);
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, blockedIssueId));
+    await db.update(issues).set({ completedAt: priorCompletion }).where(eq(issues.id, blockerIssueId));
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      issueId: blockedIssueId,
+      status: "succeeded",
+      createdAt: priorCompletion,
+      finishedAt: priorCompletion,
+      contextSnapshot: {
+        issueId: blockedIssueId,
+        legacyDispositionEpisode: { id: randomUUID(), attempt: 2, maxAttempts: 2 },
+      },
+    });
+
+    const heartbeat = heartbeatService(db);
+    const scope = { companyId, issueId: blockedIssueId };
+    expect(await heartbeat.reconcileStrandedAssignedIssues({
+      ...scope, skipRelatedRecovery: true,
+    })).toMatchObject({ escalated: 1 });
+    const [action] = await db.select().from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, blockedIssueId));
+    expect(action).toMatchObject({
+      status: "active",
+      ownerType: "board",
+      attemptCount: 2,
+      evidence: {
+        sourceMaxAttempts: 2,
+        terminalReason: "unchanged_source_state_exhausted",
+      },
+    });
+
+    for (let pass = 0; pass < 2; pass += 1) {
+      expect(await heartbeat.reconcileResolvedDependencyWakes(scope)).toMatchObject({
+        healed: 0, exhaustedDispositionSkipped: 1,
+      });
+    }
+    const readResolvedWakes = () => db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.reason, "issue_blockers_resolved"),
+    ));
+    expect(await readResolvedWakes()).toHaveLength(0);
+
+    await db.update(issues).set({ status: "in_progress", completedAt: null })
+      .where(eq(issues.id, blockerIssueId));
+    expect(await heartbeat.reconcileResolvedDependencyWakes(scope)).toMatchObject({ healed: 0 });
+    await db.update(issues).set({
+      status: "done",
+      completedAt: new Date(action.updatedAt.getTime() + 1),
+    }).where(eq(issues.id, blockerIssueId));
+    expect(await heartbeat.reconcileResolvedDependencyWakes(scope)).toMatchObject({ healed: 1 });
+    expect(await heartbeat.reconcileResolvedDependencyWakes(scope)).toMatchObject({ healed: 0 });
+    expect(await readResolvedWakes()).toHaveLength(1);
+  });
+
   it("heals a blocked dependent whose done blocker has no workspace finalize obligation", async () => {
     const { companyId, agentId, blockedIssueId, blockerIssueId } =
       await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
