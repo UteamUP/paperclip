@@ -305,7 +305,9 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     expect(guardWhoami.agentName).toBe("guard");
   }, 90_000);
 
-  it("drives `pc` CLI persona including `tasks run` lease wrapper end-to-end", async () => {
+  // Keep independent feature groups within the same 90 s budget even when
+  // each fresh CLI process is slow to start on a shared CI runner.
+  const runCli = async (args: string[], signal?: AbortSignal) => {
     const cliEnv = {
       ...process.env,
       HOME: tempHomeDir,
@@ -314,14 +316,21 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
       PAPERCLIP_CLI_PERSONA: "pc",
     };
 
-    const runCli = async (args: string[]) => {
+    const started = performance.now();
+    try {
       const { stdout } = await execFileAsync(CLI_TSX_BIN, [CLI_ENTRY, ...args], {
         env: cliEnv,
         timeout: 20_000,
+        signal,
       });
       return stdout.trim();
-    };
+    } catch {
+      // Do not emit subprocess arguments, environment, or captured output.
+      throw new Error(`pc ${args[0]} failed after ${Math.round(performance.now() - started)} ms`);
+    }
+  };
 
+  it("drives the pc CLI persona, passive posts, labels and schemas end-to-end", async () => {
     const whoamiJson = JSON.parse(await runCli(["whoami", "--json"])) as {
       companyPrefix: string;
       principalType: string;
@@ -373,6 +382,9 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     const schemaInspect = await runCli(["schemas", "get", "cli-smoke@1"]);
     expect(schemaInspect).toContain("cli-smoke@1");
 
+  }, 90_000);
+
+  it("drives pc CLI task and schedule commands plus the tasks run lease wrapper", async () => {
     const createdTask = JSON.parse(
       await runCli([
         "tasks",
@@ -420,66 +432,6 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     expect(schedListOut).toContain(schedId);
     await runCli(["schedule", "cancel", schedId]);
 
-    // `pc wait` WITHOUT --after ignores historical `posted` in #deploys and blocks for the next new event!
-    const livePoster = paperclip({ apiBase, homeDir: tempHomeDir }).as("cron-bot");
-    let waitRequestSeen = false;
-    let notifyWaitRequest: (() => void) | null = null;
-    const waitRequestArrived = new Promise<void>((resolve) => {
-      notifyWaitRequest = resolve;
-    });
-    const onServerRequest = (req: IncomingMessage) => {
-      if (!waitRequestSeen && req.url?.includes("/events/wait")) {
-        waitRequestSeen = true;
-        notifyWaitRequest?.();
-      }
-    };
-    server.on("request", onServerRequest);
-    let postInterval: ReturnType<typeof setInterval> | null = null;
-    let waitedPing: { identifier: string | null; actor: { profile: string | null } };
-    try {
-      const waitPromise = runCli([
-        "wait",
-        "deploys",
-        "--event",
-        "thread.posted",
-        "--timeout",
-        "15s",
-        "--json",
-      ]);
-      await waitRequestArrived;
-      postInterval = setInterval(() => {
-        void livePoster.post("deploys", "Scheduled live ping");
-      }, 250);
-      waitedPing = JSON.parse(await waitPromise) as {
-        identifier: string | null;
-        actor: { profile: string | null };
-      };
-    } finally {
-      server.off("request", onServerRequest);
-      if (postInterval) clearInterval(postInterval);
-    }
-    expect(waitedPing.actor.profile).toBe("cron-bot");
-    expect(waitedPing.identifier).not.toBe(posted.identifier);
-
-    // `pc agent connect` redacts PAPERCLIP_API_KEY on stdout while saving real key in 0600 profile
-    const connectStdout = await runCli([
-      "agent",
-      "connect",
-      "cli-scanner",
-      "--role",
-      "engineer",
-      "--ttl",
-      "7d",
-    ]);
-    expect(connectStdout).toContain("pcp_••••••••");
-    expect(connectStdout).not.toMatch(/PAPERCLIP_API_KEY='pcp_[A-Za-z0-9_-]{10,}'/);
-    const scannerWho = JSON.parse(await runCli(["whoami", "--as", "cli-scanner", "--json"])) as {
-      principalType: string;
-      agentName: string | null;
-    };
-    expect(scannerWho.principalType).toBe("agent");
-    expect(scannerWho.agentName).toBe("cli-scanner");
-
     // `pc tasks run` claims the task, injects PAPERCLIP_* env vars, runs child with shell: false, and completes it!
     await runCli([
       "tasks",
@@ -502,5 +454,86 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     if (afterRun.kind === "thread") {
       expect(afterRun.issue.status).toBe("done");
     }
+  }, 90_000);
+
+  it("waits for a live pc event and persists a redacted agent profile end-to-end", async () => {
+    // `pc wait` WITHOUT --after ignores historical `posted` in #deploys and blocks for the next new event!
+    const pc = paperclip({ apiBase, homeDir: tempHomeDir });
+    const historical = await pc.post("live-deploys", "Historical ping");
+    const livePoster = pc.as("cron-bot");
+    let waitRequestSeen = false;
+    let notifyWaitRequest: (() => void) | null = null;
+    const waitRequestArrived = new Promise<void>((resolve) => {
+      notifyWaitRequest = resolve;
+    });
+    const onServerRequest = (req: IncomingMessage) => {
+      if (!waitRequestSeen && req.url?.includes("/events/wait")) {
+        waitRequestSeen = true;
+        notifyWaitRequest?.();
+      }
+    };
+    server.on("request", onServerRequest);
+    const waitController = new AbortController();
+    let postInterval: ReturnType<typeof setInterval> | undefined;
+    let latchTimeout: ReturnType<typeof setTimeout> | undefined;
+    let postInFlight: Promise<void> | undefined;
+    let waitedPing: { identifier: string | null; actor: { profile: string | null } };
+    try {
+      const waitPromise = runCli([
+        "wait",
+        "live-deploys",
+        "--event",
+        "thread.posted",
+        "--timeout",
+        "15s",
+        "--json",
+      ], waitController.signal);
+      await Promise.race([
+        waitRequestArrived,
+        waitPromise.then(() => { throw new Error("pc wait exited before sending its live request"); }),
+        new Promise<never>((_, reject) => {
+          latchTimeout = setTimeout(() => reject(new Error("pc wait did not send a live request")), 20_000);
+        }),
+      ]);
+      const producerFailure = new Promise<never>((_, reject) => {
+        postInterval = setInterval(() => {
+          if (postInFlight) return;
+          postInFlight = livePoster.post("live-deploys", "Scheduled live ping")
+            .then(() => undefined, reject)
+            .finally(() => { postInFlight = undefined; });
+        }, 250);
+      });
+      waitedPing = JSON.parse(await Promise.race([waitPromise, producerFailure])) as {
+        identifier: string | null;
+        actor: { profile: string | null };
+      };
+    } finally {
+      server.off("request", onServerRequest);
+      clearTimeout(latchTimeout);
+      clearInterval(postInterval);
+      waitController.abort();
+      await postInFlight;
+    }
+    expect(waitedPing.actor.profile).toBe("cron-bot");
+    expect(waitedPing.identifier).not.toBe(historical.identifier);
+
+    // `pc agent connect` redacts PAPERCLIP_API_KEY on stdout while saving real key in 0600 profile
+    const connectStdout = await runCli([
+      "agent",
+      "connect",
+      "cli-scanner",
+      "--role",
+      "engineer",
+      "--ttl",
+      "7d",
+    ]);
+    expect(connectStdout).toContain("pcp_••••••••");
+    expect(connectStdout).not.toMatch(/PAPERCLIP_API_KEY='pcp_[A-Za-z0-9_-]{10,}'/);
+    const scannerWho = JSON.parse(await runCli(["whoami", "--as", "cli-scanner", "--json"])) as {
+      principalType: string;
+      agentName: string | null;
+    };
+    expect(scannerWho.principalType).toBe("agent");
+    expect(scannerWho.agentName).toBe("cli-scanner");
   }, 90_000);
 });
