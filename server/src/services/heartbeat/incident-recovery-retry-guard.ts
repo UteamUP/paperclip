@@ -1,6 +1,7 @@
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, desc, eq, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, type Db } from "@paperclipai/db";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "../native-runtime/native-run-payload-too-large.js";
+import { readNativePreTurnPayloadRefusalRunIds } from "../native-runtime/native-pre-turn-payload-refusal.js";
 
 /** Opt-in containment for one incident task. The deployment owns the issue UUID. */
 export const RECOVERY_RETRY_SCOPE_ENV = "PAPERCLIP_RECOVERY_RETRY_GUARD_ISSUE_ID";
@@ -70,8 +71,10 @@ export function recoveryRetryDecision(newestFirst: readonly RecoveryRun[], overs
 }
 
 /** Called while the issue's normal admission lock is held, before creating a run. */
-export async function readIncidentRecoveryRetryDecision(db: Db, companyId: string, issueId: string, agentId: string) {
+export async function readIncidentRecoveryRetryDecision(db: Db, companyId: string, issueId: string) {
   const wakeReason = sql<string | null>`coalesce(${agentWakeupRequests.reason}, ${heartbeatRuns.contextSnapshot}->>'wakeReason')`;
+  // This is an issue-wide recovery line. A quota wake can target a different
+  // agent from the one that ran the ordinary failed root.
   const recent = await db.select({
     id: heartbeatRuns.id,
     status: heartbeatRuns.status,
@@ -83,31 +86,11 @@ export async function readIncidentRecoveryRetryDecision(db: Db, companyId: strin
     .leftJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId)))
     .where(and(eq(heartbeatRuns.companyId, companyId),
-      // Ignore unrelated work on this issue by other agents, but retain
-      // a previous assignee's guarded attempt if failover changed the agent.
-      or(eq(heartbeatRuns.agentId, agentId), inArray(wakeReason, [...RECOVERY_WAKE_REASONS])),
       or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
     .limit(RECOVERY_RETRY_LIMIT + 1);
   const candidateIds = recentRecoveryLine(recent).map(run => run.id);
-  // Read the controller's immutable transition, not arbitrary output or the
-  // later exit code. A provider turn that already started rules it out.
-  const evidence = candidateIds.length ? await db.selectDistinct({ runId: heartbeatRunEvents.runId })
-    .from(heartbeatRunEvents)
-    .where(and(
-      eq(heartbeatRunEvents.companyId, companyId),
-      inArray(heartbeatRunEvents.runId, candidateIds),
-      eq(heartbeatRunEvents.eventType, "lifecycle"),
-      eq(heartbeatRunEvents.stream, "system"),
-      isNull(heartbeatRunEvents.sourceInstanceId),
-      eq(heartbeatRunEvents.message, "native session transport interrupted; same-run resume persisted"),
-      sql`${heartbeatRunEvents.payload}#>>'{failureDetail,message}' =
-        'Durable PRP command journal bound exceeded: command_payload_too_large.'`,
-      sql`not exists (select 1 from ${heartbeatRunEvents} started
-        where started.company_id = ${heartbeatRunEvents.companyId}
-          and started.run_id = ${heartbeatRunEvents.runId}
-          and started.event_type = 'turn.started' and started.seq < ${heartbeatRunEvents.seq})`,
-    )) : [];
-  return recoveryRetryDecision(recent, new Set(evidence.map(row => row.runId)));
+  const refused = await readNativePreTurnPayloadRefusalRunIds(db, companyId, candidateIds);
+  return recoveryRetryDecision(recent, refused);
 }

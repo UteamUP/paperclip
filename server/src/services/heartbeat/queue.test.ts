@@ -154,12 +154,17 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).returning();
     const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Scheduled release",
       assigneeAgentId: agent.id, status: "todo" }).returning();
-    const [failed] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+    // Quota failover can target a different agent than the failed scheduled root.
+    const priorAgent = source === "on_demand"
+      ? (await db.insert(agents).values({ companyId: company.id, name: "Previous assignee", status: "idle",
+        adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).returning())[0]
+      : agent;
+    const [failed] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: priorAgent.id,
       issueId: issue.id, nativeIssueId: issue.id, runtimeMode: "native", status: "failed", finishedAt: new Date(),
       errorCode,
       contextSnapshot: { issueId: issue.id },
     }).returning();
-    const nativeEvent = { companyId: company.id, agentId: agent.id, runId: failed.id };
+    const nativeEvent = { companyId: company.id, agentId: priorAgent.id, runId: failed.id };
     await db.insert(heartbeatRunEvents).values({
       ...nativeEvent, seq: 2, eventType: "lifecycle", stream: "system",
       message: "native session transport interrupted; same-run resume persisted",
@@ -185,7 +190,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       expect(deps.executeRun).not.toHaveBeenCalled();
 
       await db.insert(heartbeatRunEvents).values({ ...nativeEvent, seq: 1, eventType: "turn.started" });
-      expect(await readIncidentRecoveryRetryDecision(db, company.id, issue.id, agent.id))
+      expect(await readIncidentRecoveryRetryDecision(db, company.id, issue.id))
         .toEqual({ sourceRunId: failed.id, refusal: null });
     } finally {
       vi.unstubAllEnvs();

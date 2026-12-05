@@ -4106,7 +4106,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             source,
             triggerDetail,
           })) {
-            const decision = await readIncidentRecoveryRetryDecision(tx as unknown as Db, issue.companyId, issue.id, agentId);
+            const decision = await readIncidentRecoveryRetryDecision(tx as unknown as Db, issue.companyId, issue.id);
             if (decision?.refusal) {
               if (decision.refusal !== RECOVERY_RETRY_IN_FLIGHT) {
                 // Do not create a new receipt every time an external worker polls.
