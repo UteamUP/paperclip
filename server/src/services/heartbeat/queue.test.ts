@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -12,6 +12,8 @@ import { createReleaseIssueExecution } from "../../modules/wake-queue/applicatio
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 import { createHeartbeatQueue, DEFERRED_WAKE_CONTEXT_KEY, notifyOtherAgentsQueuedOnSettledIssue, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake, type HeartbeatQueueDependencies } from "./queue.js";
 import { createWakeQueue } from "../../modules/wake-queue/index.js";
+import { RECOVERY_RETRY_PAYLOAD_TOO_LARGE, RECOVERY_RETRY_SCOPE_ENV,
+  readIncidentRecoveryRetryDecision } from "./incident-recovery-retry-guard.js";
 import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
 import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
 import { settleConversationTurn } from "../agent-conversations.js";
@@ -139,6 +141,55 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
   });
   beforeEach(async () => {
     await db.execute(sql`truncate table companies restart identity cascade`);
+  });
+
+  it.each(([
+    ["issue_recovery_action_restored", "automation"],
+    ["quota_failover_v2:next", "on_demand"],
+  ] as const).flatMap(([reason, source]) => (["native_runner_process_exited", "native_session_interrupted"] as const)
+    .map(errorCode => [reason, source, errorCode] as const)))(
+    "skips %s without creating a successor for a pre-turn payload refusal (%s, %s)", async (reason, source, errorCode) => {
+    const [company] = await db.insert(companies).values({ name: "Guarded release", issuePrefix: "GR" }).returning();
+    const [agent] = await db.insert(agents).values({ companyId: company.id, name: "SRE", status: "idle",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).returning();
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Scheduled release",
+      assigneeAgentId: agent.id, status: "todo" }).returning();
+    const [failed] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      issueId: issue.id, nativeIssueId: issue.id, runtimeMode: "native", status: "failed", finishedAt: new Date(),
+      errorCode,
+      contextSnapshot: { issueId: issue.id },
+    }).returning();
+    const nativeEvent = { companyId: company.id, agentId: agent.id, runId: failed.id };
+    await db.insert(heartbeatRunEvents).values({
+      ...nativeEvent, seq: 2, eventType: "lifecycle", stream: "system",
+      message: "native session transport interrupted; same-run resume persisted",
+      payload: { failureDetail: { message: "Durable PRP command journal bound exceeded: command_payload_too_large." } },
+    });
+
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    const queue = createHeartbeatQueue(db, deps);
+    const onSkip = vi.fn();
+    vi.stubEnv(RECOVERY_RETRY_SCOPE_ENV, issue.id);
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1)
+        expect(await queue.enqueueWakeup(agent.id, {
+          source, triggerDetail: "system", reason, payload: { issueId: issue.id }, onSkip,
+        })).toBeNull();
+      expect(onSkip).toHaveBeenLastCalledWith(RECOVERY_RETRY_PAYLOAD_TOO_LARGE);
+      expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
+      expect(await db.select().from(agentWakeupRequests)).toMatchObject([{
+        status: "skipped", reason: RECOVERY_RETRY_PAYLOAD_TOO_LARGE,
+        payload: { issueId: issue.id, sourceRunId: failed.id, requestedReason: reason },
+      }]);
+      expect(deps.executeRun).not.toHaveBeenCalled();
+
+      await db.insert(heartbeatRunEvents).values({ ...nativeEvent, seq: 1, eventType: "turn.started" });
+      expect(await readIncidentRecoveryRetryDecision(db, company.id, issue.id, agent.id))
+        .toEqual({ sourceRunId: failed.id, refusal: null });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it.each([
