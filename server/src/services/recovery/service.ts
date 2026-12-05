@@ -1378,12 +1378,16 @@ export function recoveryService(
       details.source === "native_status_decision" && details.toStatus === "blocked" &&
       details.reasonCode !== "durable_dependency_blocker_bound";
     if (!selfBlocked && !nativeSelfBlocked) return false;
+    return !(await hasNewlyResolvedBlocker(companyId, blockerIssueIds, blockedTransitionAt));
+  }
+
+  async function hasNewlyResolvedBlocker(companyId: string, blockerIssueIds: string[], since: Date) {
     const newlyCompletedBlocker = await db.select({ id: issues.id }).from(issues).where(and(
       eq(issues.companyId, companyId),
       inArray(issues.id, blockerIssueIds),
-      gt(issues.completedAt, blockedTransitionAt),
+      gt(issues.completedAt, since),
     )).limit(1);
-    if (newlyCompletedBlocker.length > 0) return false;
+    if (newlyCompletedBlocker.length > 0) return true;
     const newlyFinalizedBlocker = await db.select({ id: workspaceOperations.id }).from(workspaceOperations)
       .innerJoin(issues, and(eq(issues.companyId, companyId), inArray(issues.id, blockerIssueIds),
         eq(workspaceOperations.issueId, issues.id),
@@ -1391,9 +1395,9 @@ export function recoveryService(
           and(isNull(workspaceOperations.executionWorkspaceId),
             sql`${workspaceOperations.metadata}->>'owningService' = 'workspace_recovery'`))))
       .where(and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.phase, "workspace_finalize"),
-        eq(workspaceOperations.status, "succeeded"), gt(workspaceOperations.finishedAt, blockedTransitionAt)))
+        eq(workspaceOperations.status, "succeeded"), gt(workspaceOperations.finishedAt, since)))
       .limit(1);
-    return newlyFinalizedBlocker.length === 0;
+    return newlyFinalizedBlocker.length > 0;
   }
 
   async function hasPendingWakeInteraction(companyId: string, issueId: string) {
@@ -6266,6 +6270,7 @@ export function recoveryService(
       healed: 0,
       existingWakeSkipped: 0,
       selfBlockedSkipped: 0,
+      exhaustedDispositionSkipped: 0,
       failedWakeBackoffSkipped: 0,
       livePathSkipped: 0,
       interactionSkipped: 0,
@@ -6484,6 +6489,28 @@ export function recoveryService(
             result.repeatedFailureIssueIds.push(candidate.id);
           }
           opts?.onDeferredDeadline?.(circuit.retryAt);
+          continue;
+        }
+
+        // Escalation starts a blocked cycle even when its dependencies were
+        // already done. Only a dependency resolved after escalation can wake
+        // this issue through the backstop while the board owns recovery.
+        const [escalation] = await db
+          .select({ escalatedAt: issueRecoveryActions.updatedAt })
+          .from(issueRecoveryActions)
+          .where(and(
+            eq(issueRecoveryActions.companyId, companyId),
+            eq(issueRecoveryActions.sourceIssueId, candidate.id),
+            eq(issueRecoveryActions.kind, "deliberate_wait_without_target"),
+            eq(issueRecoveryActions.status, "active"),
+            eq(issueRecoveryActions.ownerType, "board"),
+            sql`${issueRecoveryActions.wakePolicy}->>'reason' = 'unchanged_source_state_exhausted'`,
+          ))
+          .limit(1);
+        if (escalation && !(await hasNewlyResolvedBlocker(
+          companyId, readiness.blockerIssueIds, escalation.escalatedAt,
+        ))) {
+          result.exhaustedDispositionSkipped += 1;
           continue;
         }
 
