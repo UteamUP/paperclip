@@ -15,6 +15,8 @@ import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
+import { RECOVERY_RETRY_IN_FLIGHT, RECOVERY_RETRY_SCOPE_ENV, readIncidentRecoveryRetryDecision,
+  recoveryRetryGuardApplies } from "./incident-recovery-retry-guard.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -4096,6 +4098,47 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (enrichedContextSnapshot.recoveryActionId === action.id) reconciledRecoveryActionId = action.id;
           }
 
+          let guardedRetryOfRunId: string | null = null;
+          if (recoveryRetryGuardApplies({
+            configuredIssueId: process.env[RECOVERY_RETRY_SCOPE_ENV],
+            issueId: issue.id,
+            reason,
+            source,
+            triggerDetail,
+          })) {
+            const decision = await readIncidentRecoveryRetryDecision(tx as unknown as Db, issue.companyId, issue.id);
+            if (decision?.refusal) {
+              if (decision.refusal !== RECOVERY_RETRY_IN_FLIGHT) {
+                // Do not create a new receipt every time an external worker polls.
+                const [recorded] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+                  .where(and(eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
+                    eq(agentWakeupRequests.status, "skipped"), eq(agentWakeupRequests.reason, decision.refusal),
+                    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+                    sql`${agentWakeupRequests.payload}->>'sourceRunId' = ${decision.sourceRunId}`,
+                    sql`${agentWakeupRequests.payload}->>'requestedReason' = ${reason}`)).limit(1);
+                if (!recorded) await tx.insert(agentWakeupRequests).values({
+                  companyId: issue.companyId, agentId, source, triggerDetail, reason: decision.refusal,
+                  payload: { ...payload, issueId: issue.id, sourceRunId: decision.sourceRunId, requestedReason: reason },
+                  status: "skipped", requestedByActorType: opts.requestedByActorType ?? null,
+                  requestedByActorId: opts.requestedByActorId ?? null, finishedAt: new Date(),
+                });
+                if (reconciledRecoveryActionId) {
+                  await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+                    continuationDelivery: "invalidated", continuationInvalidatedReason: decision.refusal,
+                  })}::jsonb` }).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
+                    eq(issueRecoveryActions.id, reconciledRecoveryActionId),
+                    sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`));
+                  await settleCoalescedFreshContinuationHolds(tx as unknown as Db, {
+                    companyId: issue.companyId, primaryId: reconciledRecoveryActionId, delivery: "invalidated",
+                  });
+                }
+              }
+              opts.onSkip?.(decision.refusal);
+              return { kind: "skipped" as const };
+            }
+            guardedRetryOfRunId = decision?.sourceRunId ?? null;
+          }
+
           let continuationWait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
           const deferBlockedExecution = async (
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
@@ -5266,7 +5309,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             explicitContinuationRunId: explicitContinuation ? explicitContinuationRunId : null,
             retryOfRunId: failedChatRetry
               ? durableRequest!.failedRunRetry!.failedRunId
-              : opts.failedRunId ?? automaticParentRunId,
+              : opts.failedRunId ?? automaticParentRunId ?? guardedRetryOfRunId,
             contextSnapshot: enrichedContextSnapshot,
             resolveSessionIdBefore: () => resolveSessionBefore(tx),
             continuationAttempt,

@@ -56,6 +56,21 @@ orphan recovery.
 pnpm exec vitest run server/src/services/heartbeat/agent-status.test.ts server/src/__tests__/heartbeat-agent-status-recovery.test.ts
 ```
 
+### Incident-scoped recovery retry guard
+
+Deployments may set `PAPERCLIP_RECOVERY_RETRY_GUARD_ISSUE_ID` to the UUID
+of one affected task. When unset, admission is unchanged. On that task,
+system-triggered restored recovery and quota failover share at most two
+automatic successors per consecutive failed retry line. An independent
+scheduled wake or a manual Retry does not use this gate. A successful run ends
+the failed line.
+
+One recorded pre-turn payload size refusal stops both paths immediately,
+including when a later exit code hides the original refusal. If that evidence
+is missing, the shared attempt limit still applies. A skipped wake receipt
+records the triggering reason and source run. The guard neither changes
+provider connections nor restarts an existing run.
+
 ## Queued run dispatch order
 
 When an agent is at its concurrency limit, each freed slot starts the next
