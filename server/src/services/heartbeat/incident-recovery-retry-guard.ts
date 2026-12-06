@@ -38,6 +38,32 @@ export function recoveryRetryGuardApplies(input: {
       || (input.reason === "quota_failover_v2:next" && input.source === "on_demand"));
 }
 
+export const COMMENT_REOPEN_PAYLOAD_SCOPE_ENV = "PAPERCLIP_COMMENT_REOPEN_PAYLOAD_GUARD_ISSUE_ID";
+
+export function commentReopenPayloadGuardApplies(input: {
+  configuredIssueId: string | undefined;
+  issueId: string;
+  reason: string | null;
+  source: string;
+  triggerDetail: string | null;
+  contextSource: unknown;
+  commentId: string | null;
+}): boolean {
+  return input.configuredIssueId === input.issueId
+    && input.reason === "issue_reopened_via_comment"
+    && input.source === "automation"
+    && input.triggerDetail === "system"
+    && input.contextSource === "issue.comment.reopen"
+    && Boolean(input.commentId);
+}
+
+export function commentReopenPayloadRefusal(
+  decision: ReturnType<typeof recoveryRetryDecision>,
+) {
+  // This wake is not a retry. Only deterministic size evidence can refuse it.
+  return decision?.refusal === RECOVERY_RETRY_PAYLOAD_TOO_LARGE ? decision : null;
+}
+
 function isRecoveryAttempt(run: RecoveryRun): boolean {
   if (isRecoveryWake(run.wakeReason)) return true;
   return run.retryOfRunId !== null && run.wakeReason !== "retry_failed_run" && run.wakeReason !== "task_retry";

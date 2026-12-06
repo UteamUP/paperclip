@@ -71,6 +71,13 @@ is missing, the shared attempt limit still applies. A skipped wake receipt
 records the triggering reason and source run. The guard neither changes
 provider connections nor restarts an existing run.
 
+For an incident with proven unchanged oversized input, the deployment can
+also opt into suppressing automatic comment reopen wakes for a single task
+with `PAPERCLIP_COMMENT_REOPEN_PAYLOAD_GUARD_ISSUE_ID`. The original
+comment stays saved. Unlike an automatic recovery retry, this wake is not
+subject to the retry budget. Unset this separate setting once the input is
+corrected. Do not enable it for unrelated issues.
+
 ## Queued run dispatch order
 
 When an agent is at its concurrency limit, each freed slot starts the next
