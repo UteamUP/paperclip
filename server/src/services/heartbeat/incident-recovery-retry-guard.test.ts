@@ -67,6 +67,15 @@ describe("opt-in comment reopen payload guard", () => {
     expect(commentReopenPayloadGuardApplies({ ...input, commentId: null })).toBe(false);
   });
 
+  it("does not reuse oversized evidence from before a successful scheduled cycle", () => {
+    const old = run("old", null, null, "native_run_payload_too_large");
+    const success = run("scheduled", null, null, "", "succeeded");
+    const transient = run("later", null, null, "provider_initialize_timeout");
+    const evidence = new Set(["old"]);
+    expect(commentReopenPayloadRefusal(recoveryRetryDecision([success, old], evidence))).toBeNull();
+    expect(commentReopenPayloadRefusal(recoveryRetryDecision([transient, success, old], evidence))).toBeNull();
+  });
+
   it("refuses proven oversize but does not apply the recovery retry budget", () => {
     const root = run("root", null, null, "native_session_interrupted");
     const chain = [run("second", "first", restore), run("first", "root", failover), root];
