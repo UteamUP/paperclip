@@ -16,7 +16,8 @@ import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { RECOVERY_RETRY_IN_FLIGHT, RECOVERY_RETRY_SCOPE_ENV, readIncidentRecoveryRetryDecision,
-  recoveryRetryGuardApplies } from "./incident-recovery-retry-guard.js";
+  recoveryRetryGuardApplies, COMMENT_REOPEN_PAYLOAD_SCOPE_ENV, commentReopenPayloadGuardApplies,
+  commentReopenPayloadRefusal } from "./incident-recovery-retry-guard.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -4099,14 +4100,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
 
           let guardedRetryOfRunId: string | null = null;
-          if (recoveryRetryGuardApplies({
+          const guardedRecovery = recoveryRetryGuardApplies({
             configuredIssueId: process.env[RECOVERY_RETRY_SCOPE_ENV],
             issueId: issue.id,
             reason,
             source,
             triggerDetail,
-          })) {
-            const decision = await readIncidentRecoveryRetryDecision(tx as unknown as Db, issue.companyId, issue.id);
+          });
+          const guardedCommentReopen = commentReopenPayloadGuardApplies({
+            configuredIssueId: process.env[COMMENT_REOPEN_PAYLOAD_SCOPE_ENV],
+            issueId: issue.id, reason, source, triggerDetail,
+            contextSource: enrichedContextSnapshot.source,
+            commentId: wakeCommentId ?? null,
+          });
+          if (guardedRecovery || guardedCommentReopen) {
+            const evidence = await readIncidentRecoveryRetryDecision(tx as unknown as Db, issue.companyId, issue.id);
+            const decision = guardedCommentReopen ? commentReopenPayloadRefusal(evidence) : evidence;
             if (decision?.refusal) {
               if (decision.refusal !== RECOVERY_RETRY_IN_FLIGHT) {
                 // Do not create a new receipt every time an external worker polls.
@@ -4115,10 +4124,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     eq(agentWakeupRequests.status, "skipped"), eq(agentWakeupRequests.reason, decision.refusal),
                     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
                     sql`${agentWakeupRequests.payload}->>'sourceRunId' = ${decision.sourceRunId}`,
-                    sql`${agentWakeupRequests.payload}->>'requestedReason' = ${reason}`)).limit(1);
+                    sql`${agentWakeupRequests.payload}->>'requestedReason' = ${reason}`,
+                    guardedCommentReopen
+                      ? sql`${agentWakeupRequests.payload}->>'commentId' = ${wakeCommentId}`
+                      : undefined)).limit(1);
                 if (!recorded) await tx.insert(agentWakeupRequests).values({
                   companyId: issue.companyId, agentId, source, triggerDetail, reason: decision.refusal,
-                  payload: { ...payload, issueId: issue.id, sourceRunId: decision.sourceRunId, requestedReason: reason },
+                  payload: { ...payload, issueId: issue.id, sourceRunId: decision.sourceRunId, requestedReason: reason,
+                    ...(guardedCommentReopen ? { commentId: wakeCommentId } : {}) },
                   status: "skipped", requestedByActorType: opts.requestedByActorType ?? null,
                   requestedByActorId: opts.requestedByActorId ?? null, finishedAt: new Date(),
                 });
@@ -4136,7 +4149,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               opts.onSkip?.(decision.refusal);
               return { kind: "skipped" as const };
             }
-            guardedRetryOfRunId = decision?.sourceRunId ?? null;
+            if (guardedRecovery) guardedRetryOfRunId = decision?.sourceRunId ?? null;
           }
 
           let continuationWait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };

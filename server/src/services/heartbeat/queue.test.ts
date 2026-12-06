@@ -12,7 +12,7 @@ import { createReleaseIssueExecution } from "../../modules/wake-queue/applicatio
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 import { createHeartbeatQueue, DEFERRED_WAKE_CONTEXT_KEY, notifyOtherAgentsQueuedOnSettledIssue, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake, type HeartbeatQueueDependencies } from "./queue.js";
 import { createWakeQueue } from "../../modules/wake-queue/index.js";
-import { RECOVERY_RETRY_PAYLOAD_TOO_LARGE, RECOVERY_RETRY_SCOPE_ENV,
+import { COMMENT_REOPEN_PAYLOAD_SCOPE_ENV, RECOVERY_RETRY_PAYLOAD_TOO_LARGE, RECOVERY_RETRY_SCOPE_ENV,
   readIncidentRecoveryRetryDecision } from "./incident-recovery-retry-guard.js";
 import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
 import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
@@ -146,6 +146,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
   it.each(([
     ["issue_recovery_action_restored", "automation"],
     ["quota_failover_v2:next", "on_demand"],
+    ["issue_reopened_via_comment", "automation"],
   ] as const).flatMap(([reason, source]) => (["native_runner_process_exited", "native_session_interrupted"] as const)
     .map(errorCode => [reason, source, errorCode] as const)))(
     "skips %s without creating a successor for a pre-turn payload refusal (%s, %s)", async (reason, source, errorCode) => {
@@ -175,18 +176,30 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     deps.getAgent.mockResolvedValue(agent);
     const queue = createHeartbeatQueue(db, deps);
     const onSkip = vi.fn();
-    vi.stubEnv(RECOVERY_RETRY_SCOPE_ENV, issue.id);
+    const reopen = reason === "issue_reopened_via_comment";
+    const [comment] = reopen ? await db.insert(issueComments).values({
+      companyId: company.id, issueId: issue.id, authorAgentId: agent.id, origin: "comment",
+      body: "Keep the saved comment",
+    }).returning() : [];
+    vi.stubEnv(reopen ? COMMENT_REOPEN_PAYLOAD_SCOPE_ENV : RECOVERY_RETRY_SCOPE_ENV, issue.id);
     try {
       for (let attempt = 0; attempt < 2; attempt += 1)
         expect(await queue.enqueueWakeup(agent.id, {
-          source, triggerDetail: "system", reason, payload: { issueId: issue.id }, onSkip,
+          source, triggerDetail: "system", reason,
+          payload: { issueId: issue.id, ...(comment ? { commentId: comment.id, mutation: "comment" } : {}) },
+          ...(comment ? { contextSnapshot: { issueId: issue.id, wakeCommentId: comment.id,
+            source: "issue.comment.reopen" } } : {}),
+          onSkip,
         })).toBeNull();
       expect(onSkip).toHaveBeenLastCalledWith(RECOVERY_RETRY_PAYLOAD_TOO_LARGE);
       expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
       expect(await db.select().from(agentWakeupRequests)).toMatchObject([{
         status: "skipped", reason: RECOVERY_RETRY_PAYLOAD_TOO_LARGE,
-        payload: { issueId: issue.id, sourceRunId: failed.id, requestedReason: reason },
+        payload: { issueId: issue.id, sourceRunId: failed.id, requestedReason: reason,
+          ...(comment ? { commentId: comment.id } : {}) },
       }]);
+      if (comment) expect(await db.select().from(issueComments).where(eq(issueComments.id, comment.id)))
+        .toMatchObject([{ id: comment.id, issueId: issue.id, authorAgentId: agent.id, body: comment.body }]);
       expect(deps.executeRun).not.toHaveBeenCalled();
 
       await db.insert(heartbeatRunEvents).values({ ...nativeEvent, seq: 1, eventType: "turn.started" });

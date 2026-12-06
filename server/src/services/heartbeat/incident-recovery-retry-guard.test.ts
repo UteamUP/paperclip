@@ -4,6 +4,8 @@ import {
   RECOVERY_RETRY_PAYLOAD_TOO_LARGE,
   recoveryRetryDecision,
   recoveryRetryGuardApplies,
+  commentReopenPayloadGuardApplies,
+  commentReopenPayloadRefusal,
 } from "./incident-recovery-retry-guard.js";
 
 const restore = "issue_recovery_action_restored";
@@ -48,5 +50,38 @@ describe("opt-in incident recovery retry guard", () => {
     expect(recoveryRetryDecision([success, beforeSuccess], new Set())).toBeNull();
     expect(recoveryRetryDecision([after, success, beforeSuccess], new Set(["old"])))
       .toEqual({ sourceRunId: "new-root", refusal: null });
+  });
+});
+
+describe("opt-in comment reopen payload guard", () => {
+  it("binds only a saved automatic comment reopen on the selected issue", () => {
+    const input = { configuredIssueId: "selected", issueId: "selected",
+      reason: "issue_reopened_via_comment", source: "automation", triggerDetail: "system",
+      contextSource: "issue.comment.reopen", commentId: "saved-comment" };
+    expect(commentReopenPayloadGuardApplies(input)).toBe(true);
+    expect(commentReopenPayloadGuardApplies({ ...input, configuredIssueId: undefined })).toBe(false);
+    expect(commentReopenPayloadGuardApplies({ ...input, issueId: "other" })).toBe(false);
+    expect(commentReopenPayloadGuardApplies({ ...input, triggerDetail: "manual" })).toBe(false);
+    expect(commentReopenPayloadGuardApplies({ ...input, reason: "issue_commented" })).toBe(false);
+    expect(commentReopenPayloadGuardApplies({ ...input, contextSource: "issue.comment" })).toBe(false);
+    expect(commentReopenPayloadGuardApplies({ ...input, commentId: null })).toBe(false);
+  });
+
+  it("does not reuse oversized evidence from before a successful scheduled cycle", () => {
+    const old = run("old", null, null, "native_run_payload_too_large");
+    const success = run("scheduled", null, null, "", "succeeded");
+    const transient = run("later", null, null, "provider_initialize_timeout");
+    const evidence = new Set(["old"]);
+    expect(commentReopenPayloadRefusal(recoveryRetryDecision([success, old], evidence))).toBeNull();
+    expect(commentReopenPayloadRefusal(recoveryRetryDecision([transient, success, old], evidence))).toBeNull();
+  });
+
+  it("refuses proven oversize but does not apply the recovery retry budget", () => {
+    const root = run("root", null, null, "native_session_interrupted");
+    const chain = [run("second", "first", restore), run("first", "root", failover), root];
+    expect(commentReopenPayloadRefusal(recoveryRetryDecision([root], new Set()))).toBeNull();
+    expect(commentReopenPayloadRefusal(recoveryRetryDecision(chain, new Set()))).toBeNull();
+    expect(commentReopenPayloadRefusal(recoveryRetryDecision(chain, new Set(["root"]))))
+      .toMatchObject({ sourceRunId: "root", refusal: RECOVERY_RETRY_PAYLOAD_TOO_LARGE });
   });
 });
