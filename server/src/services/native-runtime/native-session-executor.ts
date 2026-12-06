@@ -14,7 +14,7 @@ import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, nativeSandbo
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
-import { nativePostResultFailureCategory, type NativePostResultFailureCategory } from "./native-post-result-failure.js";
+import { NATIVE_POST_RESULT_EXECUTION_FAILED, nativePostResultFailureCategory, type NativePostResultFailureDiagnostic, type NativePostResultFailureStep } from "./native-post-result-failure.js";
 import { logger } from "../../middleware/logger.js";
 import { canRestoreMigratedNativeSession } from "./native-workspace-migration.js";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
@@ -420,18 +420,17 @@ export class NativeCancellationPendingRecoveryError extends Error {
 }
 
 class NativePostResultFailureError extends Error {
-  readonly diagnostic: Readonly<{
-    stage: "post_result_execution";
-    category: NativePostResultFailureCategory;
-    resultAlreadyAccepted: true;
-  }>;
+  readonly diagnostic: NativePostResultFailureDiagnostic;
 
-  constructor(error: unknown) {
-    // Keep the existing control classification. These labels explain why its
-    // failure write was rejected; they grant no finalization or retry authority.
-    super("native_session_lease_lost");
+  constructor(error: unknown, step: NativePostResultFailureStep | undefined) {
+    // The diagnostic read proved the owner still holds the lease. Report the
+    // rejected transition without exposing raw exception text or granting
+    // finalization authority.
+    super(NATIVE_POST_RESULT_EXECUTION_FAILED);
     const category = nativePostResultFailureCategory(error);
-    this.diagnostic = Object.freeze({ stage: "post_result_execution", category, resultAlreadyAccepted: true });
+    this.diagnostic = Object.freeze({ stage: "post_result_execution", category, resultAlreadyAccepted: true,
+      ...(step ? { step } : {}),
+    });
   }
 }
 
@@ -12326,6 +12325,7 @@ async function executePaperclipNativeSessionAttempt(
   );
   let native: Awaited<ReturnType<typeof executeNativeSession>>;
   let acceptedOutcome: NativeAcceptedOutcome | null = null;
+  let postResultStep: NativePostResultFailureStep | undefined;
   let releaseGoalController: (() => void) | null = null;
   const releaseRegisteredGoalController = () => {
     // The controller is assigned from the asynchronous onSession callback.
@@ -13312,7 +13312,9 @@ async function executePaperclipNativeSessionAttempt(
     } else nativeAccountingComplete = observedAccountingUsage !== null
       && observedAccountingTurn !== undefined && observedAccountingTurn === native.turnId;
     native = { ...native, usage: observedAccountingUsage };
+    postResultStep = "accounting";
     await persistAccountingUsage(native.usage, nativeAccountingComplete);
+    postResultStep = "credential_cleanup";
     try {
       await completeManagedNativeCredentialTurn(managedCredentialSession);
     } catch {
@@ -13323,18 +13325,25 @@ async function executePaperclipNativeSessionAttempt(
       }
       await input.onLog?.("stderr", "[paperclip-runner] managed credential refresh failed; provider session retired.\n");
     }
-    acceptedOutcome = await readSavedNativeAcceptedOutcome(input.db, input.execution.binding, native.turnId);
+    postResultStep = "accepted_outcome";
+    // The stored override is only possible for a failed terminal.
+    if (native.terminal.runTerminalState === "failed") {
+      acceptedOutcome = await retryTransientLockContention(() =>
+        readSavedNativeAcceptedOutcome(input.db, input.execution.binding, native.turnId));
+    }
     if (native.terminal.runTerminalState === "succeeded" || acceptedOutcome) {
       // A truncated, verified external-chat wake cannot settle from the
       // provider's partial inline prompt. The run-scoped reader records a
       // durable complete-page receipt; this fence revalidates that exact
       // current snapshot before any native finalization can become authoritative.
+      postResultStep = "wake_fence";
       await assertCurrentWakeCommentsRead(
         input.db,
         input.execution.binding,
         expectedCurrentWakeComments,
       );
     }
+    postResultStep = undefined;
     await trace.record({
       name: "native.result.finalize",
       parentName: "task.settle",
@@ -13859,7 +13868,7 @@ async function executePaperclipNativeSessionAttempt(
             .for("update", { of: nativeRunFinalizations, noWait: true })
             // A failed diagnostic read must retain the existing control error.
             .catch(() => []);
-          if (acceptedUnderCurrentAuthority) throw new NativePostResultFailureError(error);
+          if (acceptedUnderCurrentAuthority) throw new NativePostResultFailureError(error, postResultStep);
           throw new Error("native_session_lease_lost");
         }
         const [runBeforeWrite] = await tx

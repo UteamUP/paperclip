@@ -9,6 +9,9 @@ describe("native post-result failure diagnostic", () => {
     expect(nativePostResultFailureCategory(new AggregateError([unsettled], "close and receipt failed")))
       .toBe("runner_settlement_incomplete");
     expect(nativePostResultFailureCategory(Object.assign(new Error("missing"), { code: "ENOENT" }))).toBe("io_not_found");
+    expect(nativePostResultFailureCategory(new Error("driver wrapper", {
+      cause: Object.assign(new Error("SYNTHETIC private SQL"), { code: "40P01" }),
+    }))).toBe("database_contention");
     expect(nativePostResultFailureCategory(new Error("SYNTHETIC other failure"))).toBe("execution_failure");
   });
 
@@ -16,6 +19,10 @@ describe("native post-result failure diagnostic", () => {
     const diagnostic = { stage: "post_result_execution", category: "runner_settlement_incomplete", resultAlreadyAccepted: true };
     const control = Object.assign(new Error("native_session_lease_lost"), { diagnostic });
     expect(readNativePostResultFailureDiagnostic(control)).toEqual(diagnostic);
+    expect(readNativePostResultFailureDiagnostic({ diagnostic: { ...diagnostic, step: "wake_fence" } }))
+      .toEqual({ ...diagnostic, step: "wake_fence" });
+    expect(readNativePostResultFailureDiagnostic({ diagnostic: { ...diagnostic, step: "/SYNTHETIC/private" } }))
+      .toEqual(diagnostic);
     expect(readNativePostResultFailureDiagnostic(new Error("wrapped", { cause: control }))).toEqual(diagnostic);
     expect(readNativePostResultFailureDiagnostic(Object.assign(new Error("native_session_lease_lost"),
       { diagnostic: { ...diagnostic, category: "/SYNTHETIC/private" } }))).toBeNull();

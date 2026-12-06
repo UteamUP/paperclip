@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -754,7 +755,10 @@ export async function assertCurrentWakeCommentsRead(
   },
   expectedBinding?: CurrentWakeCommentsBinding | null,
 ): Promise<void> {
-  await db.transaction(async (tx) => {
+  // The fence reads a fresh snapshot on each attempt. A database lock
+  // conflict must not discard a completed turn, but an unread or changed
+  // wake is still a hard refusal and is never retried.
+  await retryTransientLockContention(() => db.transaction(async (tx) => {
     const locked = await tx
       .select({
         resultJson: heartbeatRuns.resultJson,
@@ -838,5 +842,5 @@ export async function assertCurrentWakeCommentsRead(
     if (receipt.snapshotDigest !== snapshot.snapshotDigest) {
       throw new Error(NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ);
     }
-  });
+  }));
 }

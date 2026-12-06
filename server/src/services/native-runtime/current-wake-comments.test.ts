@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   companies,
@@ -156,6 +156,24 @@ describeEmbeddedPostgres("current external-chat wake comment reader", () => {
       .where(eq(issues.id, issueId));
     return { companyId, agentId, issueId, runId, comments, commentIds };
   }
+
+  it.each(["40P01", "55P03", "40001"])("rechecks the current fence after rolled-back SQLSTATE %s", async code => {
+    const seeded = await seed({ bodies: ["Complete inline request"], fallbackFetchNeeded: false });
+    const retryDb = Object.create(db) as Db;
+    const transaction = vi.fn(db.transaction.bind(db)).mockRejectedValueOnce(
+      new Error("database wrapper", { cause: Object.assign(new Error("contention"), { code }) }),
+    );
+    Object.defineProperty(retryDb, "transaction", { value: transaction });
+    await expect(assertCurrentWakeCommentsRead(retryDb, seeded, null)).resolves.toBeUndefined();
+    expect(transaction).toHaveBeenCalledTimes(2);
+
+    // A permanent binding refusal on the retry still has to win.
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, seeded.issueId));
+    transaction.mockClear().mockRejectedValueOnce(Object.assign(new Error("contention"), { code }));
+    await expect(assertCurrentWakeCommentsRead(retryDb, seeded, null))
+      .rejects.toThrow("native_current_wake_comments_binding_changed");
+    expect(transaction).toHaveBeenCalledTimes(2);
+  });
 
   it("exposes no reader for an inline-complete wake", async () => {
     const seeded = await seed({

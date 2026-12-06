@@ -259,7 +259,8 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
         }
       });
       await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ name: "NativeWorkspaceFinalizeScheduledError", reasonCode: "workspace_sync_out_failed", terminalFailure: false });
-      expect((controlError as Error).message).toBe("native_session_lease_lost");
+      expect((controlError as Error).message).toBe(diagnosticExpected
+        ? "native_post_result_execution_failed" : "native_session_lease_lost");
       if (scenario === "diagnostic-lock-busy") {
         expect(settledWhileLocked).toBe(true);
         expect(diagnosticLockError?.code).toBe("55P03");
@@ -331,7 +332,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
 
     if (scenario === "terminal-unreadable") {
       // Without a rebuildable accepted result, no succeeded finalize row is written.
-      await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_session_lease_lost" });
+      await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_post_result_execution_failed" });
       const operations = await finalizations();
       expect(operations.map(operation => operation.status)).toEqual(["failed"]);
       return;
@@ -344,7 +345,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
         if (operation.phase === "workspace_finalize") throw new Error("workspace check failed");
         return record(operation);
       });
-      await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_session_lease_lost", diagnostic: { category: "runner_settlement_incomplete" } });
+      await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_post_result_execution_failed", diagnostic: { category: "runner_settlement_incomplete" } });
       const [after] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
       expect(after).toMatchObject({ phase: "retryable_failure", leaseOwner: null, failureCode: "workspace_finalization_failed" });
       return;
@@ -399,7 +400,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async options => actual.executePaperclipNativeSession({ ...options, useRunnerd: false,
       backend: { descriptor: async () => { throw new Error("Unexpected provider call"); }, openSession: async () => { throw new Error("Unexpected provider call"); } } }));
 
-    await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_session_lease_lost", diagnostic: { category: "io_not_found" } });
+    await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_post_result_execution_failed", diagnostic: { category: "io_not_found" } });
 
     // The executor hands its exact lease to finalization, which records the
     // workspace failure for repair instead of waiting out the lease TTL.

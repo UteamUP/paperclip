@@ -17,7 +17,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetReservations, caseHandoffs, cases, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetReservations, caseHandoffs, cases, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -1030,6 +1030,33 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect((await read(f.run.id)).status).toBe("failed");
     expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledOnce();
     expect(f.deps.finalizeAgentStatus).toHaveBeenCalledOnce();
+  });
+
+  it("does not classify accepted native work as bootstrap from a stale run snapshot", async () => {
+    const f = await fixture();
+    const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Accepted native result" }).returning();
+    const [run] = await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issue.id,
+      usageJson: { inputTokens: 20, outputTokens: 8 } }).where(eq(heartbeatRuns.id, f.run.id)).returning();
+    await prepareNativeHeartbeatRun({ db, run, issue, environmentLeaseId: randomUUID() });
+    const prepared = await read(run.id);
+    const [result] = await db.insert(nativeRunResults).values({ companyId: run.companyId, issueId: issue.id, runId: run.id,
+      completionContractId: prepared.completionContractId!, canonicalSha256: "a".repeat(64),
+      serverFingerprint: randomUUID(), schemaStatus: "accepted", resultJson: {
+        terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded" },
+      } }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId: run.companyId, issueId: issue.id,
+      runId: run.id, resultId: result.id, phase: "workspace_finalizing" });
+
+    await f.completion.failRun({ ...f.failure(new Error("native_post_result_execution_failed")),
+      issueId: issue.id, legacyAdapterEntered: false, nativeDispatchMayHaveStarted: true });
+
+    const saved = await read(run.id);
+    expect(saved.resultJson).not.toHaveProperty("executionRecovery");
+    expect(saved.usageJson).toMatchObject({ inputTokens: 20, outputTokens: 8 });
+    expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0])
+      .toMatchObject({ resultId: result.id, phase: "workspace_finalizing" });
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: run.id }),
+      { suppressImmediateRecovery: true });
   });
 
   it("keeps durable result-less native failure authoritative and suppresses generic replacement recovery", async () => {

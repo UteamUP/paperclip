@@ -1370,6 +1370,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       .limit(1)
       .then((rows) => rows[0] ?? null)
       .catch(() => null);
+    // The in-memory run may predate native dispatch. A bound accepted result
+    // is durable evidence that this failure happened after provider work.
+    const nativeResultAlreadyAccepted = nativeCoordinator?.resultId != null;
     const nativeTerminalFailureCode =
       nativeCoordinator?.phase === "terminal_failure" &&
       nativeCoordinator.resultId === null
@@ -1473,7 +1476,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             {}),
           ...(stoppedDuringFailure ? controllerLeaseLossResultJson(signal) : {}),
           ...nativePreDispatchFailure,
-          ...(!legacyAdapterEntered && run.runtimeMode !== "native"
+          ...(!legacyAdapterEntered && run.runtimeMode !== "native" && !nativeResultAlreadyAccepted
             ? {
                 executionRecovery: {
                   kind: "bootstrap",
@@ -1579,10 +1582,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       await settleStorageWaitMessage(livenessRun, fallbackRetry?.outcome === "scheduled" ? fallbackRetry : storageWait, err);
       await releaseIssueExecutionAndPromote(livenessRun, {
         // Native recovery owns the original heartbeat run through
-        // exhaustion. Once its durable coordinator has classified a
-        // terminal failure, generic issue recovery must not create a
-        // replacement retryOfRunId chain for the same provider work.
-        suppressImmediateRecovery: nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
+        // exhaustion. Once its durable coordinator has accepted a result or
+        // classified a terminal provider failure, generic issue recovery
+        // must not create a replacement retryOfRunId chain.
+        suppressImmediateRecovery: nativeResultAlreadyAccepted || nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
           || storageWait?.outcome === "retry_exhausted" || nativePreDispatchRetry?.outcome === "scheduled",
       });
       await handleIssueReviewPathDisposition(livenessRun);
