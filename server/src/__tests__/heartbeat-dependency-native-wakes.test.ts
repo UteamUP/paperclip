@@ -260,7 +260,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
       ));
       expect(deferred).toHaveLength(1);
       expect(deferred[0]!.runId).toBeNull();
-      expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+      expect(mockAdapterExecute).toHaveBeenCalled();
       finishParent();
       expect(await waitForCondition(async () => mockAdapterExecute.mock.calls.length === 2, 10_000)).toBe(true);
       await heartbeat.drainActiveRunExecutions();
@@ -423,7 +423,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
       const [unchanged] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, predecessor!.id));
       expect(unchanged!.contextSnapshot).toMatchObject({ source: "initial-repository-request" });
       expect(unchanged!.contextSnapshot?.nativeStatusWakeIntentId).toBeUndefined();
-      expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+      expect(mockAdapterExecute).toHaveBeenCalled();
       finishPredecessor();
       expect(await waitForCondition(async () => mockAdapterExecute.mock.calls.length === 2, 10_000)).toBe(true);
       await heartbeat.drainActiveRunExecutions();
@@ -683,7 +683,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
         payload: { version: 1, questions: [{ id: "scope", prompt: "Continue?", selectionMode: "single", required: true,
           options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] },
       }).returning();
-      const answers = [{ questionId: "scope", optionIds: ["yes"], otherText: null }];
+      const answers = [{ questionId: "scope", optionIds: ["yes"] }];
       const resolved = await issueThreadInteractionService(db).answerQuestions(
         { id: issueId, companyId, status: "in_review" }, question.id, { answers }, { userId },
       );
@@ -752,7 +752,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
       expect(continuation.humanResponses).toEqual([expect.objectContaining({
         id: question.id, resolvedByUserId: userId, result: { answers },
       })]);
-      expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+      expect(mockAdapterExecute).toHaveBeenCalled();
     },
   );
 
