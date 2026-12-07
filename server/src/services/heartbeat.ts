@@ -7,6 +7,7 @@ import { createStalledQueuedRunCancel } from "./heartbeat/stalled-queued-run.js"
 import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 import {
   extractUteamupGuidFromDescription,
+  PreferredModelFailure,
   resolveUteamupPreferredModel,
   type UteamupPreferredModelResolution,
 } from "./uteamup-preferred-model.js";
@@ -2561,12 +2562,6 @@ export function heartbeatService(
       if (uteamupGuid) {
         uteamupPreferredModel = await resolveUteamupPreferredModel(uteamupGuid);
         if (uteamupPreferredModel.kind === "invalid") {
-          const now = new Date();
-          await setRunStatusIfRunning(run.id, "failed", {
-            error: uteamupPreferredModel.reason,
-            errorCode: "unsupported_preferred_model",
-            finishedAt: now,
-          });
           await appendRunEvent(run, {
             eventType: "lifecycle",
             stream: "system",
@@ -2578,7 +2573,10 @@ export function heartbeatService(
               outcome: "failed",
             },
           });
-          return;
+          throw new PreferredModelFailure(
+            "unsupported_preferred_model",
+            uteamupPreferredModel.reason,
+          );
         }
         if (uteamupPreferredModel.kind === "read_error") {
           await appendRunEvent(run, {
@@ -2939,53 +2937,6 @@ export function heartbeatService(
           throw new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Configure this connection pool", { configurationIncomplete: { reason: "ai_connection_unavailable", companyId: agent.companyId, agentId: agent.id, responsibleUserId, actionUrl: `/agents/${agent.id}/runtime`, fingerprint: `ai-router:${requestedAiBinding.connectionId}` } });
         }
       }
-      if (uteamupPreferredModel?.kind === "selected") {
-        const actualProvider = aiBinding?.provider ?? readNonEmptyString(config.provider) ?? null;
-        const actualModel = readNonEmptyString(config.model) ?? null;
-        if (
-          actualProvider !== uteamupPreferredModel.provider ||
-          actualModel !== uteamupPreferredModel.model
-        ) {
-          const now = new Date();
-          const message = `Preferred model ${uteamupPreferredModel.provider}/${uteamupPreferredModel.model} is unavailable (resolved ${actualProvider ?? "none"}/${actualModel ?? "none"})`;
-          await setRunStatusIfRunning(run.id, "failed", {
-            error: message,
-            errorCode: "preferred_model_unavailable",
-            finishedAt: now,
-          });
-          await appendRunEvent(run, {
-            eventType: "lifecycle",
-            stream: "system",
-            level: "error",
-            message,
-            payload: {
-              taskId: issueId,
-              runId: run.id,
-              requestedProvider: uteamupPreferredModel.provider,
-              requestedModel: uteamupPreferredModel.model,
-              actualProvider,
-              actualModel,
-              outcome: "failed",
-            },
-          });
-          return;
-        }
-        await appendRunEvent(run, {
-          eventType: "lifecycle",
-          stream: "system",
-          level: "info",
-          message: "Applied UteamUP preferredModel for run",
-          payload: {
-            taskId: issueId,
-            runId: run.id,
-            requestedProvider: uteamupPreferredModel.provider,
-            requestedModel: uteamupPreferredModel.model,
-            actualProvider,
-            actualModel,
-            outcome: "matched",
-          },
-        });
-      }
       if (isConversation(issueContext)) {
         delete context.resumeSessionParams;
         delete context.resumeSessionDisplayId;
@@ -3067,6 +3018,48 @@ export function heartbeatService(
             ...(requestedAiBinding?.mode === "router" ? parseObject(parseObject(context.aiRouterSelection).runtimeConfig) : {}),
           },
         });
+        if (uteamupPreferredModel?.kind === "selected") {
+          const actualProvider =
+            aiBinding?.provider ?? readNonEmptyString(sourceWorkspaceConfig.provider) ?? null;
+          const actualModel = readNonEmptyString(sourceWorkspaceConfig.model) ?? null;
+          if (
+            actualProvider !== uteamupPreferredModel.provider ||
+            actualModel !== uteamupPreferredModel.model
+          ) {
+            const message = `Preferred model ${uteamupPreferredModel.provider}/${uteamupPreferredModel.model} is unavailable (resolved ${actualProvider ?? "none"}/${actualModel ?? "none"})`;
+            await appendRunEvent(run, {
+              eventType: "lifecycle",
+              stream: "system",
+              level: "error",
+              message,
+              payload: {
+                taskId: issueId,
+                runId: run.id,
+                requestedProvider: uteamupPreferredModel.provider,
+                requestedModel: uteamupPreferredModel.model,
+                actualProvider,
+                actualModel,
+                outcome: "failed",
+              },
+            });
+            throw new PreferredModelFailure("preferred_model_unavailable", message);
+          }
+          await appendRunEvent(run, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "info",
+            message: "Applied UteamUP preferredModel for run",
+            payload: {
+              taskId: issueId,
+              runId: run.id,
+              requestedProvider: uteamupPreferredModel.provider,
+              requestedModel: uteamupPreferredModel.model,
+              actualProvider,
+              actualModel,
+              outcome: "matched",
+            },
+          });
+        }
         const selection = await timePreparation("environment_selection", () => selectHeartbeatEnvironment(db, {
           run, agent,
           task: { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace,

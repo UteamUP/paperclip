@@ -56,9 +56,27 @@ export function validatePreferredModelContract(report: Record<string, unknown>):
   return { kind: "selected", provider: matched.provider, model: matched.model };
 }
 
+export type PreferredModelFailureCode =
+  | "unsupported_preferred_model"
+  | "preferred_model_unavailable";
+
+export class PreferredModelFailure extends Error {
+  readonly code: PreferredModelFailureCode;
+
+  constructor(code: PreferredModelFailureCode, message: string) {
+    super(message);
+    this.name = "PreferredModelFailure";
+    this.code = code;
+  }
+}
+
 async function defaultUteamupReportFetcher(guid: string): Promise<Record<string, unknown>> {
-  const cliPath = process.env.PAPERCLIP_UTEAMUP_CLI_PATH || "/Users/gisligudmundsson/.local/bin/uteamup-agent";
-  const { stdout } = await execFileAsync(cliPath, ["-P", "prod", "bugsandfeatures", "get", guid, "-o", "json"], {
+  const cliPath = process.env.PAPERCLIP_UTEAMUP_CLI_PATH?.trim() || "uteamup-agent";
+  const profile = process.env.PAPERCLIP_UTEAMUP_CLI_PROFILE?.trim();
+  const args = profile
+    ? ["-P", profile, "bugsandfeatures", "get", guid, "-o", "json"]
+    : ["bugsandfeatures", "get", guid, "-o", "json"];
+  const { stdout } = await execFileAsync(cliPath, args, {
     timeout: 10_000,
     maxBuffer: 1024 * 1024,
   });
