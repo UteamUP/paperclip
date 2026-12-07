@@ -517,6 +517,14 @@ export function decideQueuedRunStaleness(
     };
   }
 
+  if (facts.dependenciesBlocked && !facts.continuesNoWorkRunOnBlockedTask) {
+    return { stale: true, errorCode: "issue_dependencies_blocked",
+      reason: "Cancelled because issue dependencies became blocked before dispatch",
+      details: { issueId: facts.issueId,
+        unresolvedBlockerIssueIds: facts.dependenciesBlocked.unresolvedBlockerIssueIds,
+        unresolvedBlockerCount: facts.dependenciesBlocked.unresolvedBlockerCount } };
+  }
+
   if (facts.isResolvedInteractionContinuation || facts.isConnectionContinuation) {
     // A todo task that has never started has no parked execution to protect.
     const startsUnstartedTask = facts.issueStatus === "todo" && facts.isUnstartedTaskQuestionAnswer === true;
@@ -613,14 +621,6 @@ export function decideQueuedRunStaleness(
       reason: "Cancelled because the task moved to backlog before its assignment run could start",
       details: { issueId: facts.issueId, currentStatus: facts.issueStatus },
     };
-  }
-
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.dependenciesBlocked && !facts.continuesNoWorkRunOnBlockedTask) {
-    return { stale: true, errorCode: "issue_dependencies_blocked",
-      reason: "Cancelled because issue dependencies became blocked before replacement dispatch",
-      details: { issueId: facts.issueId,
-        unresolvedBlockerIssueIds: facts.dependenciesBlocked.unresolvedBlockerIssueIds,
-        unresolvedBlockerCount: facts.dependenciesBlocked.unresolvedBlockerCount } };
   }
 
   if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !facts.continuesNoWorkRunOnBlockedTask) {

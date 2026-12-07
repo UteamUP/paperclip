@@ -546,6 +546,7 @@ import {
   extractWakeCommentIds,
   deriveCommentId,
   isResolvedInteractionContinuationWakeContext,
+  isQuestionAnswerWake,
 } from "../modules/run-dispatch/index.js";
 import {
   createWakeQueue,
@@ -2405,12 +2406,13 @@ export function heartbeatService(
             .listDependencyReadiness(agent.companyId, [issueId])
             .then((rows) => rows.get(issueId) ?? null))
         : null;
-      // A verified human answer on a task with open blockers is a bounded turn
+      // An eligible non-question response on a task with open blockers is a bounded turn
       // without checkout. A blocked task keeps that turn even if its last
       // blocker finished during preparation. An active task (for example one
       // waiting in review) checks out normally once its blockers are resolved;
       // while they are open, checkout would refuse the answer with a 422.
-      const dependencyResponse = issueId && (issueContext?.status === "blocked"
+      const questionAnswer = isQuestionAnswerWake(context);
+      const dependencyResponse = issueId && !questionAnswer && (issueContext?.status === "blocked"
           || issueDependencyReadiness?.isDependencyReady === false)
         && context.dependencyBlockedInteraction === true
         && await isVerifiedDependencyInteractionResponse(db, { companyId: agent.companyId,
@@ -2421,7 +2423,7 @@ export function heartbeatService(
         !dependencyResponse &&
         isResolvedInteractionContinuationWakeContext(context)
       ) {
-        try {
+        const checkoutInteraction = async () => {
           // Claim the issue under the same active-status predicate used by the
           // queued-run staleness gate. This is the final atomic guard before
           // dispatch: an operator parking the issue after claim but before this
@@ -2444,8 +2446,13 @@ export function heartbeatService(
             );
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+        };
+        try {
+          await checkoutInteraction();
         } catch (error) {
-          if (!isCheckoutConflictError(error)) throw error;
+          const blockedAtCheckout = questionAnswer && error instanceof HttpError && error.status === 422 &&
+            Array.isArray(parseObject(error.details).unresolvedBlockerIssueIds);
+          if (!blockedAtCheckout && !isCheckoutConflictError(error)) throw error;
           const staleness = await runDispatch.cancelStaleQueuedRun({
             runId: run.id,
             companyId: run.companyId,
@@ -2455,7 +2462,10 @@ export function heartbeatService(
             applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
             return;
           }
-          throw error;
+          // If the final dependency resolved between checkout and the locked
+          // staleness check, use the ordinary guarded checkout again.
+          if (!blockedAtCheckout || staleness.outcome !== "not_stale") throw error;
+          await checkoutInteraction();
         }
         issueContext = await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
       }

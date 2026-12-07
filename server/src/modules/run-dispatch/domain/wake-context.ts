@@ -182,9 +182,14 @@ export function allowsIssueInteractionWake(
   return Boolean(deriveCommentId(contextSnapshot));
 }
 
+export function isQuestionAnswerWake(context: Record<string, unknown> | null | undefined): boolean {
+  return context?.interactionKind === "ask_user_questions" &&
+    context.interactionStatus === "answered" && Boolean(readNonEmptyString(context.interactionId));
+}
+
 /**
  * Whether a wake may run while its issue still has unresolved blockers: a
- * verified comment or human-response interaction, or a stalled child or blocker
+ * verified comment, eligible non-question interaction, or a stalled child or blocker
  * (`issue_blocker_stalled`, once per stall), which the assignee must be able
  * to re-delegate, escalate or block on while that dependency is stuck. The
  * caller verifies the stall against server state (`verifyBlockerStallWake`);
@@ -198,6 +203,9 @@ export function allowsDependencyBlockedWake(
   verifiedInteractionResponse = false,
   verifiedIssueMonitor = false,
 ): boolean {
+  // A saved question answer is available on the normal dependency-ready wake.
+  // Even an answer carrying a comment reference is not a new triage comment.
+  if (isQuestionAnswerWake(contextSnapshot)) return false;
   return (
     allowsIssueInteractionWake(contextSnapshot, interactionWakeReasons) ||
     verifiedBlockerStall ||

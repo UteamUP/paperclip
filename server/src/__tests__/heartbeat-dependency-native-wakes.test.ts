@@ -45,6 +45,10 @@ import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapte
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import * as workspacePreparation from "../services/heartbeat/workspace-preparation.js";
 import { WorkspaceBusyDeferral } from "../services/heartbeat/retries.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { issueService } from "../services/issues.js";
+import { buildExecutionContinuation } from "../services/execution-continuation.js";
+import { buildIssueBlockersResolvedWakeStateKey, findExistingIssueBlockersResolvedWakeForReadyState } from "../services/issue-dependency-wakeups.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -654,15 +658,113 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
     expect(recoveredIntent).toMatchObject({ status: "coalesced" });
   });
 
-  it.each(["answered", "accepted", "rejected", "pending", "missing", "wrong_issue", "agent_resolved", "changed_before_dispatch",
-    "workspace_wait", "workspace_wait_changed", "blocker_finishes", "in_review_answered", "in_review_blocker_finishes"] as const)(
-    "delivers only a saved human response while dependencies remain blocked: %s", async response => {
+  it.each(["ready", "blocked", "dependency_added_before_dispatch"] as const)(
+    "preserves the authenticated review answer and respects dependency readiness: %s", async scenario => {
+      const companyId = randomUUID(), agentId = randomUUID(), blockerId = randomUUID(), issueId = randomUUID();
+      const userId = "responsible-user";
+      await db.insert(companies).values({ id: companyId, name: "Question wait fixture",
+        issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`, defaultResponsibleUserId: userId });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
+        status: "active", membershipRole: "member" });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Question owner", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true } }, permissions: {} });
+      await db.insert(issues).values([
+        { id: blockerId, companyId, title: "Prerequisite", status: "todo", responsibleUserId: userId },
+        { id: issueId, companyId, title: "Review with a question", status: "in_review",
+          assigneeAgentId: agentId, responsibleUserId: userId },
+      ]);
+      const addBlocker = () => db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+      if (scenario === "blocked") await addBlocker();
+
+      const [question] = await db.insert(issueThreadInteractions).values({
+        companyId, issueId, createdByAgentId: agentId, kind: "ask_user_questions", status: "pending",
+        continuationPolicy: "wake_assignee", requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only",
+        title: "Continue?",
+        payload: { version: 1, questions: [{ id: "scope", prompt: "Continue?", selectionMode: "single", required: true,
+          options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] },
+      }).returning();
+      const answers = [{ questionId: "scope", optionIds: ["yes"], otherText: null }];
+      const resolved = await issueThreadInteractionService(db).answerQuestions(
+        { id: issueId, companyId, status: "in_review" }, question.id, { answers }, { userId },
+      );
+      expect(resolved).toMatchObject({ status: "answered", result: { answers } });
+
+      let added = false;
+      const service = scenario !== "dependency_added_before_dispatch" ? heartbeat : heartbeatService(db, {
+        beforeResolvedInteractionContinuationDispatchCheck: async () => {
+          if (!added) {
+            added = true;
+            await addBlocker();
+          }
+        },
+      });
+      const context = { issueId, taskId: issueId, interactionId: question.id, interactionKind: question.kind,
+        interactionStatus: resolved.status, wakeReason: "issue_commented" };
+      const answerWake = await service.wakeup(agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: userId,
+        idempotencyKey: `interaction:${question.id}:answered`,
+        payload: { ...context, mutation: "interaction" }, contextSnapshot: context,
+      });
+      await service.drainActiveRunExecutions();
+      if (scenario === "blocked") {
+        expect(answerWake).toBeNull();
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
+        expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)))
+          .toEqual([expect.objectContaining({ reason: "issue_dependencies_blocked", status: "skipped", runId: null })]);
+      } else {
+        expect(answerWake).not.toBeNull();
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, answerWake!.id));
+        if (scenario === "ready") {
+          expect(run).toMatchObject({ status: "succeeded", errorCode: null });
+        } else {
+          expect(run).toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked" });
+        }
+      }
+
+      let delivery = answerWake;
+      if (scenario !== "ready") {
+        expect(mockAdapterExecute).not.toHaveBeenCalled();
+        const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+        expect(agent.status).not.toBe("error");
+        expect(await issueService(db).listWakeableBlockedDependents(blockerId)).toEqual([]);
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, blockerId));
+        const [dependent] = await issueService(db).listWakeableBlockedDependents(blockerId);
+        expect(dependent).toMatchObject({ id: issueId, assigneeAgentId: agentId });
+        const readyState = { dependentIssueId: issueId, blockerIssueIds: dependent.blockerIssueIds,
+          blockedTransitionAt: dependent.blockedTransitionAt };
+        delivery = await service.wakeup(agentId, {
+          source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved",
+          requestedByActorType: "user", requestedByActorId: userId,
+          idempotencyKey: buildIssueBlockersResolvedWakeStateKey(readyState),
+          payload: { issueId, resolvedBlockerIssueId: blockerId, blockerIssueIds: dependent.blockerIssueIds },
+          contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_blockers_resolved" },
+        });
+        await service.drainActiveRunExecutions();
+        expect(await findExistingIssueBlockersResolvedWakeForReadyState(db, { companyId, ...readyState })).not.toBeNull();
+      }
+
+      expect(delivery).not.toBeNull();
+      const [completed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, delivery!.id));
+      expect(completed).toMatchObject({ status: "succeeded", errorCode: null });
+      const continuation = await buildExecutionContinuation({ db, companyId, issueId, agentId,
+        context: completed.contextSnapshot ?? {}, summary: null, exposeLowTrustRaw: false });
+      expect(continuation.humanResponses).toEqual([expect.objectContaining({
+        id: question.id, resolvedByUserId: userId, result: { answers },
+      })]);
+      expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["accepted", "rejected", "pending", "missing", "wrong_issue", "agent_resolved", "changed_before_dispatch",
+    "workspace_wait", "workspace_wait_changed", "blocker_finishes", "in_review_confirmation", "in_review_blocker_finishes"] as const)(
+    "delivers only an eligible saved confirmation while dependencies remain blocked: %s", async response => {
       const companyId = randomUUID(), agentId = randomUUID(), blockerId = randomUUID(), issueId = randomUUID();
       // A task waiting in review can still have open blockers. The answer must
       // reach its assignee without a checkout that the blockers would refuse.
       // Once its last blocker finishes, the reviewed task resumes through its
       // normal checkout instead of staying in a bounded turn.
-      const reviewed = response === "in_review_answered" || response === "in_review_blocker_finishes";
+      const reviewed = response === "in_review_confirmation" || response === "in_review_blocker_finishes";
       const blockerFinishes = response === "blocker_finishes" || response === "in_review_blocker_finishes";
       const parentStatus = reviewed ? "in_review" : "blocked";
       await db.insert(companies).values({ id: companyId, name: "Response fixture",
@@ -678,19 +780,15 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
           responsibleUserId: "responsible-user" },
       ]);
       await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
-      const confirmation = response === "accepted" || response === "rejected";
-      const status = confirmation ? response : response === "pending" ? "pending" : "answered";
+      const status = response === "pending" || response === "rejected" ? response : "accepted";
       const [interaction] = await db.insert(issueThreadInteractions).values({ companyId,
         issueId: response === "wrong_issue" ? blockerId : issueId, createdByAgentId: agentId,
-        kind: confirmation ? "request_confirmation" : "ask_user_questions", status,
+        kind: "request_confirmation", status,
         title: "Setup access", resolvedByUserId: response === "pending" || response === "agent_resolved" ? null : "responsible-user",
         resolvedByAgentId: response === "agent_resolved" ? agentId : null,
         resolvedAt: response === "pending" ? null : new Date(),
-        payload: confirmation ? { version: 1, prompt: "Continue setup?" }
-          : { version: 1, questions: [{ id: "access", prompt: "Can setup continue?", selectionMode: "single",
-            options: [{ id: "ready", label: "Access is ready" }] }] },
-        result: response === "pending" ? null : confirmation ? { version: 1, outcome: response }
-          : { version: 1, answers: [{ questionId: "access", optionIds: ["ready"] }] },
+        payload: { version: 1, prompt: "Continue setup?" },
+        result: response === "pending" ? null : { version: 1, outcome: status },
       }).returning();
       const context = { issueId, mutation: "interaction", interactionId: response === "missing" ? randomUUID() : interaction.id,
         interactionKind: interaction.kind, interactionStatus: status, wakeReason: "issue_commented" };
@@ -728,7 +826,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
         expect((await service.promoteDueScheduledRetries(new Date(Date.now() + 5 * 60_000))).runIds).toContain(retry.id);
         await service.resumeQueuedRuns();
       }
-      const shouldDeliver = ["answered", "accepted", "rejected", "workspace_wait", "blocker_finishes", "in_review_answered",
+      const shouldDeliver = ["accepted", "rejected", "workspace_wait", "blocker_finishes", "in_review_confirmation",
         "in_review_blocker_finishes"].includes(response);
       if (shouldDeliver) {
         expect(wake).not.toBeNull();
@@ -747,7 +845,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
         // The checked-out task's ordinary disposition repair may follow; the
         // saved answer itself is delivered once.
         if (response !== "in_review_blocker_finishes") expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
-        if (response === "answered") {
+        if (response === "accepted") {
           // A resource wait keeps the same bounded interaction and must not
           // strand the answer again at scheduled promotion.
           const [retry] = await db.insert(heartbeatRuns).values({ companyId, agentId,
