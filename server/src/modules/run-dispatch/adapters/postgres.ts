@@ -83,6 +83,7 @@ import {
   allowsIssueInteractionWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
+  isQuestionAnswerWake,
   isResolvedInteractionContinuationWakeContext,
 } from "../domain/wake-context.js";
 import type {
@@ -522,12 +523,13 @@ export function createPostgresRunDispatchAdapter(
             .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
               eq(agentWakeupRequests.id, input.wakeupRequestId))).then(rows => rows[0]?.actor ?? null) : null })
       : false;
-    const responseAdmitted = readiness && !readiness.isDependencyReady
+    const questionAnswer = isQuestionAnswerWake(input.contextSnapshot);
+    const responseAdmitted = readiness && !readiness.isDependencyReady && !questionAnswer
       && input.contextSnapshot.dependencyBlockedInteraction === true
       && await isVerifiedDependencyInteractionResponse(dbOrTx, { companyId: input.companyId,
         issueId, agentId: input.agentId, context: input.contextSnapshot });
     const preparationWait = input.contextSnapshot.preparationWait;
-    const preparationWaitAdmitted = Boolean(readiness && !readiness.isDependencyReady
+    const preparationWaitAdmitted = Boolean(readiness && !readiness.isDependencyReady && !questionAnswer
       && input.contextSnapshot.dependencyBlockedInteraction === true
       && preparationWait && typeof preparationWait === "object" && !Array.isArray(preparationWait)
       && typeof (preparationWait as Record<string, unknown>).kind === "string");
@@ -706,18 +708,19 @@ export function createPostgresRunDispatchAdapter(
         : false;
 
     const retryReasonKind = classifyRetryReasonKind(retryReason);
-    // Dependency edges can change after scheduled promotion without changing
-    // the displayed status. Read them again under the queued/final issue lock.
-    const replacementReadiness = issue && retryReasonKind === "native_safe_replacement"
+    // Dependencies can change without changing the displayed task status.
+    // Recheck both replacement work and question answers under the issue lock.
+    const questionAnswer = isQuestionAnswerWake(context);
+    const replacementReadiness = issue && (retryReasonKind === "native_safe_replacement" || questionAnswer)
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
       : null;
-    const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && (
+    const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && !questionAnswer && (
       (context.blockerStall && await verifyBlockerStallWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
         contextSnapshot: context, requestedByActorType: null })) ||
       await verifyIssueMonitorWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context })
     )
       ? null : replacementReadiness;
-    const continuesNoWorkRun = retryReasonKind === "native_safe_replacement" && issue?.status === "blocked"
+    const continuesNoWorkRun = !questionAnswer && retryReasonKind === "native_safe_replacement" && issue?.status === "blocked"
       && await continuesNoWorkRunOnBlockedTask(dbOrTx as unknown as Db, { companyId: input.companyId, runId: input.runId });
     return {
       runId: input.runId,
@@ -738,7 +741,7 @@ export function createPostgresRunDispatchAdapter(
       issueExecutionRunId: issue?.executionRunId ?? null,
       issueCheckoutRunId: issue?.checkoutRunId ?? null,
       isResolvedInteractionContinuation,
-      isDependencyBlockedInteractionResponse: Boolean(isResolvedInteractionContinuation && issue?.status === "blocked"
+      isDependencyBlockedInteractionResponse: Boolean(!questionAnswer && isResolvedInteractionContinuation && issue?.status === "blocked"
         && context.dependencyBlockedInteraction === true
         && await isVerifiedDependencyInteractionResponse(dbOrTx, { companyId: input.companyId, issueId,
           agentId: input.agentId, context })),
