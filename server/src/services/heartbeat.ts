@@ -5,6 +5,11 @@ import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScop
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
 import { createStalledQueuedRunCancel } from "./heartbeat/stalled-queued-run.js";
 import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
+import {
+  extractUteamupGuidFromDescription,
+  resolveUteamupPreferredModel,
+  type UteamupPreferredModelResolution,
+} from "./uteamup-preferred-model.js";
 import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
 import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHECK_MS, type RunStartHandover } from "./run-start-handover.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
@@ -2536,6 +2541,58 @@ export function heartbeatService(
               issueContext.assigneeAdapterOverrides,
             )
           : null;
+      const uteamupGuid =
+        issueId &&
+        issueContext &&
+        !["done", "cancelled"].includes(issueContext.status ?? "")
+          ? extractUteamupGuidFromDescription(issueContext.description)
+          : null;
+      let uteamupPreferredModel: UteamupPreferredModelResolution | null = null;
+      if (uteamupGuid) {
+        uteamupPreferredModel = await resolveUteamupPreferredModel(uteamupGuid);
+        if (uteamupPreferredModel.kind === "invalid") {
+          const now = new Date();
+          await setRunStatusIfRunning(run.id, "failed", {
+            error: uteamupPreferredModel.reason,
+            errorCode: "unsupported_preferred_model",
+            finishedAt: now,
+          });
+          await appendRunEvent(run, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "error",
+            message: uteamupPreferredModel.reason,
+            payload: {
+              taskId: issueId,
+              runId: run.id,
+              outcome: "failed",
+            },
+          });
+          return;
+        }
+        if (uteamupPreferredModel.kind === "read_error") {
+          await appendRunEvent(run, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "warn",
+            message: "Failed to read UteamUP preferredModel; keeping existing execution path",
+            payload: {
+              taskId: issueId,
+              runId: run.id,
+              reason: uteamupPreferredModel.reason,
+            },
+          });
+        } else if (uteamupPreferredModel.kind === "selected") {
+          issueAssigneeOverrides = {
+            ...(issueAssigneeOverrides ?? {}),
+            adapterConfig: {
+              ...(issueAssigneeOverrides?.adapterConfig ?? {}),
+              provider: uteamupPreferredModel.provider,
+              model: uteamupPreferredModel.model,
+            },
+          };
+        }
+      }
       const experimentalInstanceSettings =
         await timePreparation("instance_settings", () => instanceSettings.getExperimental());
       const isolatedWorkspacesEnabled =
@@ -2871,6 +2928,53 @@ export function heartbeatService(
           }
           throw new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Configure this connection pool", { configurationIncomplete: { reason: "ai_connection_unavailable", companyId: agent.companyId, agentId: agent.id, responsibleUserId, actionUrl: `/agents/${agent.id}/runtime`, fingerprint: `ai-router:${requestedAiBinding.connectionId}` } });
         }
+      }
+      if (uteamupPreferredModel?.kind === "selected") {
+        const actualProvider = aiBinding?.provider ?? readNonEmptyString(config.provider) ?? null;
+        const actualModel = readNonEmptyString(config.model) ?? null;
+        if (
+          actualProvider !== uteamupPreferredModel.provider ||
+          actualModel !== uteamupPreferredModel.model
+        ) {
+          const now = new Date();
+          const message = `Preferred model ${uteamupPreferredModel.provider}/${uteamupPreferredModel.model} is unavailable (resolved ${actualProvider ?? "none"}/${actualModel ?? "none"})`;
+          await setRunStatusIfRunning(run.id, "failed", {
+            error: message,
+            errorCode: "preferred_model_unavailable",
+            finishedAt: now,
+          });
+          await appendRunEvent(run, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "error",
+            message,
+            payload: {
+              taskId: issueId,
+              runId: run.id,
+              requestedProvider: uteamupPreferredModel.provider,
+              requestedModel: uteamupPreferredModel.model,
+              actualProvider,
+              actualModel,
+              outcome: "failed",
+            },
+          });
+          return;
+        }
+        await appendRunEvent(run, {
+          eventType: "lifecycle",
+          stream: "system",
+          level: "info",
+          message: "Applied UteamUP preferredModel for run",
+          payload: {
+            taskId: issueId,
+            runId: run.id,
+            requestedProvider: uteamupPreferredModel.provider,
+            requestedModel: uteamupPreferredModel.model,
+            actualProvider,
+            actualModel,
+            outcome: "matched",
+          },
+        });
       }
       if (isConversation(issueContext)) {
         delete context.resumeSessionParams;
