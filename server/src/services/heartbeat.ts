@@ -5,6 +5,11 @@ import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScop
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
 import { createStalledQueuedRunCancel } from "./heartbeat/stalled-queued-run.js";
 import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
+import {
+  extractUteamupGuidFromDescription,
+  resolveUteamupPreferredModel,
+  type UteamupPreferredModelResolution,
+} from "./uteamup-preferred-model.js";
 import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
 import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHECK_MS, type RunStartHandover } from "./run-start-handover.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
@@ -290,6 +295,7 @@ import {
 import {
   prepareChatCompletionTurn,
   chatCompletionAlreadyReported,
+  ChatCompletionSupersededError,
 } from "./chat-completion-delivery.js";
 
 import {
@@ -315,6 +321,7 @@ import {
 } from "./native-local-process-stop.js";
 
 import {
+  LegacyControllerLeaseLostError,
   legacyControllerBootId,
   watchLegacyControllerLease,
 } from "./legacy-controller-lease.js";
@@ -343,6 +350,7 @@ import { resumePauseInterruptedWork } from "./issue-tree-resume.js";
 import {
   adapterExecutionControls,
   createAdapterExecutionControl,
+  registerPreparationAbortController,
 } from "./adapter-execution-control.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
@@ -532,6 +540,7 @@ import {
   buildWorkspaceValidationRecoveryNoticeSeed,
   type StrandedRecoveryNoticeSeed,
 } from "./recovery/stranded-notice.js";
+import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 
 import { recoveryService } from "./recovery/service.js";
 import {
@@ -1264,7 +1273,13 @@ export function heartbeatService(
         recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE,
       };
     }
-    return { notice: buildImmediateExecutionPathRecoveryNoticeSeed({ status: input.issueStatus }), recoveryCause: undefined };
+    return {
+      notice: buildImmediateExecutionPathRecoveryNoticeSeed({
+        status: input.issueStatus,
+        workspaceProviderFailure: readWorkspaceProviderFailure(input.runRow.resultJson),
+      }),
+      recoveryCause: undefined,
+    };
   }
 
   const wakeQueue = createWakeQueue(db, {
@@ -2139,6 +2154,7 @@ export function heartbeatService(
     } catch (error) { logger.warn({ runId: run.id, error }, "Could not start run startup status"); }
     const timePreparation = createHeartbeatPreparationTiming(run.id);
     const executionControl = createAdapterExecutionControl();
+    const unregisterPreparationAbort = registerPreparationAbortController(run.id, executionControl.controller);
     endStorageOutageWaitOn(executionControl.controller.signal);
     reportStorageOutageWaitsTo(createStorageWaitNotice({ run, appendRunEvent }));
     // This coarse scope also covers host finalization after the adapter returns.
@@ -2535,6 +2551,58 @@ export function heartbeatService(
               issueContext.assigneeAdapterOverrides,
             )
           : null;
+      const uteamupGuid =
+        issueId &&
+        issueContext &&
+        !["done", "cancelled"].includes(issueContext.status ?? "")
+          ? extractUteamupGuidFromDescription(issueContext.description)
+          : null;
+      let uteamupPreferredModel: UteamupPreferredModelResolution | null = null;
+      if (uteamupGuid) {
+        uteamupPreferredModel = await resolveUteamupPreferredModel(uteamupGuid);
+        if (uteamupPreferredModel.kind === "invalid") {
+          const now = new Date();
+          await setRunStatusIfRunning(run.id, "failed", {
+            error: uteamupPreferredModel.reason,
+            errorCode: "unsupported_preferred_model",
+            finishedAt: now,
+          });
+          await appendRunEvent(run, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "error",
+            message: uteamupPreferredModel.reason,
+            payload: {
+              taskId: issueId,
+              runId: run.id,
+              outcome: "failed",
+            },
+          });
+          return;
+        }
+        if (uteamupPreferredModel.kind === "read_error") {
+          await appendRunEvent(run, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "warn",
+            message: "Failed to read UteamUP preferredModel; keeping existing execution path",
+            payload: {
+              taskId: issueId,
+              runId: run.id,
+              reason: uteamupPreferredModel.reason,
+            },
+          });
+        } else if (uteamupPreferredModel.kind === "selected") {
+          issueAssigneeOverrides = {
+            ...(issueAssigneeOverrides ?? {}),
+            adapterConfig: {
+              ...(issueAssigneeOverrides?.adapterConfig ?? {}),
+              provider: uteamupPreferredModel.provider,
+              model: uteamupPreferredModel.model,
+            },
+          };
+        }
+      }
       const experimentalInstanceSettings =
         await timePreparation("instance_settings", () => instanceSettings.getExperimental());
       const isolatedWorkspacesEnabled =
@@ -2871,6 +2939,53 @@ export function heartbeatService(
           throw new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Configure this connection pool", { configurationIncomplete: { reason: "ai_connection_unavailable", companyId: agent.companyId, agentId: agent.id, responsibleUserId, actionUrl: `/agents/${agent.id}/runtime`, fingerprint: `ai-router:${requestedAiBinding.connectionId}` } });
         }
       }
+      if (uteamupPreferredModel?.kind === "selected") {
+        const actualProvider = aiBinding?.provider ?? readNonEmptyString(config.provider) ?? null;
+        const actualModel = readNonEmptyString(config.model) ?? null;
+        if (
+          actualProvider !== uteamupPreferredModel.provider ||
+          actualModel !== uteamupPreferredModel.model
+        ) {
+          const now = new Date();
+          const message = `Preferred model ${uteamupPreferredModel.provider}/${uteamupPreferredModel.model} is unavailable (resolved ${actualProvider ?? "none"}/${actualModel ?? "none"})`;
+          await setRunStatusIfRunning(run.id, "failed", {
+            error: message,
+            errorCode: "preferred_model_unavailable",
+            finishedAt: now,
+          });
+          await appendRunEvent(run, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "error",
+            message,
+            payload: {
+              taskId: issueId,
+              runId: run.id,
+              requestedProvider: uteamupPreferredModel.provider,
+              requestedModel: uteamupPreferredModel.model,
+              actualProvider,
+              actualModel,
+              outcome: "failed",
+            },
+          });
+          return;
+        }
+        await appendRunEvent(run, {
+          eventType: "lifecycle",
+          stream: "system",
+          level: "info",
+          message: "Applied UteamUP preferredModel for run",
+          payload: {
+            taskId: issueId,
+            runId: run.id,
+            requestedProvider: uteamupPreferredModel.provider,
+            requestedModel: uteamupPreferredModel.model,
+            actualProvider,
+            actualModel,
+            outcome: "matched",
+          },
+        });
+      }
       if (isConversation(issueContext)) {
         delete context.resumeSessionParams;
         delete context.resumeSessionDisplayId;
@@ -3057,6 +3172,7 @@ export function heartbeatService(
       }));
       let preparedWorkspace;
       try {
+        executionControl.controller.signal.throwIfAborted();
         preparedWorkspace = await prepareWorkspace();
       } catch (error) {
         if (!(error instanceof RetryWorkspaceRefused) || !freshRetryFallback) throw error;
@@ -3957,9 +4073,14 @@ export function heartbeatService(
         }
         if (err instanceof NativeCancellationPendingRecoveryError) {
           await preserveNativeWorkspaceOnFailure();
+          // A fresh attempt that never entered dispatch had no provider work and
+          // no other controller, so it settles the recorded Stop itself. A
+          // restart-recovery or reattach attempt may still have a live remote
+          // runner; it keeps waiting for that owner's acknowledgement.
           await cancelRunInternal(
             run.id,
             "Recovered durable native run cancellation",
+            nativeDispatchMayHaveStarted() ? undefined : { nativeExitedBeforeDispatch: true },
           );
           return;
         }
@@ -4140,6 +4261,12 @@ export function heartbeatService(
           eventMessage: "stale execution continuation cancelled before dispatch",
           suppressImmediateRecovery: true,
         });
+      } else if (outerErr instanceof ChatCompletionSupersededError && !nativeDispatchMayHaveStarted()) {
+        await cancelRunInternal(run.id, outerErr.code, {
+          errorCode: outerErr.code,
+          eventMessage: "superseded chat completion turn cancelled before dispatch",
+          suppressImmediateRecovery: true,
+        });
       } else if (outerErr instanceof AgentDirectoryPreparationDeferral && await finalizeAgentDirectoryBusyDeferral(run, outerErr)
         .catch(deferralErr => {
           logger.error({ err: deferralErr, runId }, "failed to finalize agent-directory deferral");
@@ -4160,15 +4287,25 @@ export function heartbeatService(
           },
         );
       } else if (!(await leaveToNextController(outerErr))) {
-        await preserveNativeWorkspaceOnFailure();
-        if (!nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
-          await runCompletion.failRunSetup({
-            run, runId, outerErr, signal: executionControl.controller.signal,
-            providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
-            nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
-            identityRedactor, readFailureReportSecrets,
-          });
-          legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
+        const cancelledBeforeDispatch =
+          !legacyAdapterEntered &&
+          !nativeDispatchStarted &&
+          executionControl.controller.signal.aborted &&
+          !(executionControl.controller.signal.reason instanceof LegacyControllerLeaseLostError) &&
+          (await getRun(run.id).catch(() => null))?.status === "cancelled";
+        if (cancelledBeforeDispatch) {
+          logger.info({ runId: run.id }, "run preparation stopped after cancellation");
+        } else {
+          await preserveNativeWorkspaceOnFailure();
+          if (!nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
+            await runCompletion.failRunSetup({
+              run, runId, outerErr, signal: executionControl.controller.signal,
+              providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
+              nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
+              identityRedactor, readFailureReportSecrets,
+            });
+            legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
+          }
         }
         // A failed re-preparation must not keep its recovery claim open.
         if (runOptions.nativeRestartRecovery && !legacyAdapterEntered && !nativeDispatchStarted)
@@ -4425,6 +4562,7 @@ export function heartbeatService(
         }
       } finally {
         controllerLease.stop();
+        unregisterPreparationAbort();
         activeRunExecutions.delete(run.id);
         try { finishRunStartupStages(run.id); } catch { /* Status display never blocks settlement. */ }
         heartbeatQueue.releaseClaimBackoffsForTask(run);

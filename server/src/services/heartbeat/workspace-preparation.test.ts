@@ -2905,6 +2905,15 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(acquire.mock.calls[0]![0]).not.toHaveProperty("reattachRemoteLease");
   });
 
+  it("enables recoverPluginTask for same-run native resume with nativeLeaseOwner", async () => {
+    const { input, envOrchestrator } = await fixture();
+    input.reuse.runOptions = { nativeLeaseOwner: "resume-owner" };
+    const reached = new Error("Reached same-run native resume acquisition");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun").mockRejectedValue(reached);
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(reached);
+    expect(acquire).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ recoverPluginTask: true }));
+  });
+
   it("binds a replacement workspace from realization and snapshots the restore lease", async () => {
     const { input, envOrchestrator, issue } = await fixture();
     const realize = envOrchestrator.realizeForRun;
@@ -2918,5 +2927,16 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(result.persistedExecutionWorkspace!.name).toBe("Realized workspace");
     result.activeEnvironmentLease!.lease.metadata!.remoteCwd = "/rebound";
     expect(result.workspaceRestoreSource!.metadata?.remoteCwd).toBe("/original");
+  });
+
+  it("aborts before acquiring an environment when Stop already aborted preparation", async () => {
+    const { input, envOrchestrator } = await fixture();
+    const controller = new AbortController();
+    const stopped = new Error("Cancelled by a board operator");
+    controller.abort(stopped);
+    input.signal = controller.signal;
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun");
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toBe(stopped);
+    expect(acquire).not.toHaveBeenCalled();
   });
 });
