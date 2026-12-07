@@ -9,16 +9,35 @@ describe("native post-result failure diagnostic", () => {
     expect(nativePostResultFailureCategory(new AggregateError([unsettled], "close and receipt failed")))
       .toBe("runner_settlement_incomplete");
     expect(nativePostResultFailureCategory(Object.assign(new Error("missing"), { code: "ENOENT" }))).toBe("io_not_found");
+    expect(nativePostResultFailureCategory(new Error("driver wrapper", {
+      cause: Object.assign(new Error("SYNTHETIC private SQL"), { code: "40P01" }),
+    }))).toBe("database_contention");
     expect(nativePostResultFailureCategory(new Error("SYNTHETIC other failure"))).toBe("execution_failure");
+    expect(nativePostResultFailureCategory(new Error("native_current_wake_comments_unread"))).toBe("wake_fence_refused");
+    expect(nativePostResultFailureCategory(new Error("wrapper", {
+      cause: new Error("native_current_wake_comments_changed_after_read"),
+    }))).toBe("wake_fence_refused");
+    expect(nativePostResultFailureCategory(new AggregateError([
+      new Error("native_current_wake_comments_binding_changed"),
+    ], "wake fence"))).toBe("wake_fence_refused");
+    expect(nativePostResultFailureCategory(new Error("paperclip_current_wake_comments_snapshot_changed"))).toBe("wake_fence_refused");
+    expect(nativePostResultFailureCategory(new Error("native_current_wake_comments_unread_extra"))).toBe("execution_failure");
   });
 
   it("reads only the closed labels from an error or its cause", () => {
     const diagnostic = { stage: "post_result_execution", category: "runner_settlement_incomplete", resultAlreadyAccepted: true };
     const control = Object.assign(new Error("native_session_lease_lost"), { diagnostic });
     expect(readNativePostResultFailureDiagnostic(control)).toEqual(diagnostic);
+    expect(readNativePostResultFailureDiagnostic({ diagnostic: { ...diagnostic, step: "wake_fence" } }))
+      .toEqual({ ...diagnostic, step: "wake_fence" });
+    expect(readNativePostResultFailureDiagnostic({ diagnostic: { ...diagnostic, step: "/SYNTHETIC/private" } }))
+      .toEqual(diagnostic);
     expect(readNativePostResultFailureDiagnostic(new Error("wrapped", { cause: control }))).toEqual(diagnostic);
     expect(readNativePostResultFailureDiagnostic(Object.assign(new Error("native_session_lease_lost"),
       { diagnostic: { ...diagnostic, category: "/SYNTHETIC/private" } }))).toBeNull();
     expect(readNativePostResultFailureDiagnostic(new Error("native_session_lease_lost"))).toBeNull();
+    expect(readNativePostResultFailureDiagnostic(Object.assign(new Error("native_post_result_execution_failed"), {
+      diagnostic: { stage: "post_result_execution", category: "wake_fence_refused", resultAlreadyAccepted: true },
+    }))).toEqual({ stage: "post_result_execution", category: "wake_fence_refused", resultAlreadyAccepted: true });
   });
 });

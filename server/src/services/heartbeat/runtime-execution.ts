@@ -1216,14 +1216,16 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     // The control code can be a fencing label; the closed diagnostic says
     // what actually failed after an accepted result (no provider text).
     const postResultFailure = readNativePostResultFailureDiagnostic(adapterErr);
-    // A runner that could not prove suspension after an accepted result left a
-    // local workspace untouched: there is nothing to copy back. Settle the
-    // accepted result instead of failing the run over runner bookkeeping.
-    // Rebuild the accepted result before writing any finalize status: only a
-    // proven, complete accepted result may record workspace finalization as
-    // succeeded.
+    // A local accepted result with no workspace copy-back can still finish.
+    // Incomplete runner suspension and generic post-result bookkeeping do not
+    // mean the lease was lost. I/O, lock contention, and wake-fence refusals
+    // stay on the failure path. Rebuild the accepted result before writing any
+    // finalize status: only a proven, complete accepted result may record
+    // workspace finalization as succeeded.
+    const settleablePostResultFailure = postResultFailure?.category === "runner_settlement_incomplete"
+      || postResultFailure?.category === "execution_failure";
     let acceptedResult = nativeRuntimeResolution.kind === "native"
-      && postResultFailure?.category === "runner_settlement_incomplete"
+      && settleablePostResultFailure
       && !nativeWorkspaceSync && !remoteWorkspaceAuthority
       ? await (async () => {
           const resultId = await db.select({ resultId: nativeRunFinalizations.resultId }).from(nativeRunFinalizations)
@@ -1305,7 +1307,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (settleAcceptedResult && acceptedResult) {
         // Finalize exactly as a returned result would, then let the ordinary
         // completion path settle the run, session, accounting and agent.
-        await onLog("stderr", "[paperclip] runner settlement was incomplete after the result was accepted; finalizing the accepted result\n")
+        const settlementLog = postResultFailure?.category === "execution_failure"
+          ? "[paperclip] post-result bookkeeping failed after the result was accepted; finalizing the accepted result\n"
+          : "[paperclip] runner settlement was incomplete after the result was accepted; finalizing the accepted result\n";
+        await onLog("stderr", settlementLog)
           .catch(() => undefined);
         try {
           await measureRunPhase("execution.native_finalize", () => finalizeNativeRun({

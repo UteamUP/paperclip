@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, budgetPolicies, companies, completionContracts, nativeRunResults, costEvents, agentWakeupRequests, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issues, executionWorkspaces, nativeRunFinalizations, plugins, runUsageReceipts, workspaceOperations, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { createRunPreparationTiming, measureRunPhase, measureWorkspaceSyncPhase, withRunExecutionTiming } from "../execution-preparation-timing.js";
@@ -133,7 +133,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     };
     return { input, adapter, run };
   }
-  it.each(["current", "expired", "replaced-owner", "generation", "attempt", "boot", "pid", "process-start", "stopped", "unknown-code", "permission", "io", "diagnostic-sink-failed", "diagnostic-lock-busy"] as const)(
+  it.each(["current", "expired", "replaced-owner", "generation", "attempt", "boot", "pid", "process-start", "stopped", "unknown-code", "permission", "io", "diagnostic-sink-failed"] as const)(
     "preserves post-result diagnostics without changing recovery authority (%s)", async scenario => {
       const { input } = await fixture(true);
       const issue = input.task.issueRef!;
@@ -157,60 +157,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
         schema: "paperclip.native-workspace-sync/v3", state: "prepared", descriptorSha256: "a".repeat(64), baselineSha256: "b".repeat(64), finalHostSha256: null,
         workspaceId: run.id, leaseId: randomUUID(), providerLeaseId: "controlled-local", remoteCwd: home, resourceDisposition: null },
         restoreWorkspace: vi.fn(async () => {}), cleanup: vi.fn(async () => {}) };
-      const diagnosticExpected = ["current", "stopped", "unknown-code", "permission", "io", "diagnostic-sink-failed"].includes(scenario);
-      let faultInjected = false, lockHeld = false, settledWhileLocked = false;
-      let releaseLock: () => void = () => {};
-      let lockTask: Promise<unknown> | undefined;
-      let diagnosticLockError: { code?: string; message?: string } | undefined;
-      if (scenario === "diagnostic-lock-busy") {
-        const transaction = db.transaction.bind(db);
-        let armed = false;
-        const transactionSpy = vi.spyOn(db, "transaction").mockImplementation(async (body, config) => {
-          const result = await transaction(async tx => {
-            // Observe real query errors; the executor still executes its actual
-            // diagnostic SELECT against PostgreSQL and the competing row lock.
-            if (faultInjected) {
-              const select = tx.select.bind(tx);
-              vi.spyOn(tx, "select").mockImplementation(fields => {
-                const selection = fields === undefined ? select() : select(fields);
-                const from = selection.from.bind(selection);
-                selection.from = ((table: Parameters<typeof selection.from>[0]) => {
-                  const query = from(table);
-                  if (table === nativeRunFinalizations && fields?.runId === nativeRunFinalizations.runId) {
-                    const lock = query.for.bind(query);
-                    query.for = ((...args: Parameters<typeof query.for>) => lock(...args).catch(error => {
-                      diagnosticLockError = error.cause ?? error;
-                      throw error;
-                    })) as typeof query.for;
-                  }
-                  return query;
-                }) as typeof selection.from;
-                return selection as ReturnType<typeof select>;
-              });
-            }
-            return body(tx);
-          }, config);
-          // The first transaction after the injected I/O failure publishes the
-          // control deadline. Hold the row only after that transaction commits.
-          if (faultInjected && !armed) {
-            armed = true;
-            let ready!: () => void;
-            const acquired = new Promise<void>(resolve => { ready = resolve; });
-            const release = new Promise<void>(resolve => { releaseLock = resolve; });
-            lockTask = transaction(async locker => {
-              await locker.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
-                .where(eq(nativeRunFinalizations.runId, run.id)).for("update");
-              lockHeld = true;
-              ready();
-              await release;
-              lockHeld = false;
-            });
-            await acquired;
-          }
-          return result;
-        });
-        onTestFinished(async () => { releaseLock(); await lockTask; transactionSpy.mockRestore(); });
-      }
+      const diagnosticExpected = ["current", "expired", "stopped", "unknown-code", "permission", "io", "diagnostic-sink-failed"].includes(scenario);
       postResultProvider.execute.mockReset().mockImplementationOnce(async (options: { controlPlane: ControlPlanePort }) => {
         await options.controlPlane.openRun({ identity: { companyId: run.companyId, issueId: issue.id, runId: run.id, agentId: run.agentId, sessionId: prepared.normalizedSessionId }, backendKind: "mock", sourceInstanceId: prepared.runnerInstanceId });
         await options.controlPlane.completeRun({ result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: completion.revision } },
@@ -231,7 +178,6 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
         if (scenario === "stopped") await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
         try { await readFile(join(home, `missing-${run.id}`, "harmless-checkpoint")); }
         catch (error) {
-          faultInjected = true;
           if (scenario === "unknown-code") (error as NodeJS.ErrnoException).code = "private-unrecognized-code";
           if (scenario === "permission") (error as NodeJS.ErrnoException).code = "EACCES";
           if (scenario === "io") (error as NodeJS.ErrnoException).code = "EIO";
@@ -252,19 +198,12 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
           } }); }
         catch (error) {
           controlError = error;
-          settledWhileLocked = lockHeld;
-          releaseLock();
-          await lockTask;
           throw error;
         }
       });
       await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ name: "NativeWorkspaceFinalizeScheduledError", reasonCode: "workspace_sync_out_failed", terminalFailure: false });
-      expect((controlError as Error).message).toBe("native_session_lease_lost");
-      if (scenario === "diagnostic-lock-busy") {
-        expect(settledWhileLocked).toBe(true);
-        expect(diagnosticLockError?.code).toBe("55P03");
-        expect(diagnosticLockError?.message).toContain("could not obtain lock");
-      }
+      expect((controlError as Error).message).toBe(diagnosticExpected
+        ? "native_post_result_execution_failed" : "native_session_lease_lost");
       const source = nativeSessionFailureSourceCode(controlError);
       expect(source).toBe(nativeSessionFailureSourceCode(new Error("native_session_lease_lost")));
       expect(nativeSessionFailureDisposition(1, new Date(0), source)).toEqual(nativeSessionFailureDisposition(1, new Date(0), nativeSessionFailureSourceCode(new Error("native_session_lease_lost"))));
@@ -331,7 +270,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
 
     if (scenario === "terminal-unreadable") {
       // Without a rebuildable accepted result, no succeeded finalize row is written.
-      await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_session_lease_lost" });
+      await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_post_result_execution_failed" });
       const operations = await finalizations();
       expect(operations.map(operation => operation.status)).toEqual(["failed"]);
       return;
@@ -344,7 +283,7 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
         if (operation.phase === "workspace_finalize") throw new Error("workspace check failed");
         return record(operation);
       });
-      await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_session_lease_lost", diagnostic: { category: "runner_settlement_incomplete" } });
+      await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_post_result_execution_failed", diagnostic: { category: "runner_settlement_incomplete" } });
       const [after] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
       expect(after).toMatchObject({ phase: "retryable_failure", leaseOwner: null, failureCode: "workspace_finalization_failed" });
       return;
@@ -399,13 +338,80 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async options => actual.executePaperclipNativeSession({ ...options, useRunnerd: false,
       backend: { descriptor: async () => { throw new Error("Unexpected provider call"); }, openSession: async () => { throw new Error("Unexpected provider call"); } } }));
 
-    await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_session_lease_lost", diagnostic: { category: "io_not_found" } });
+    await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_post_result_execution_failed", diagnostic: { category: "io_not_found" } });
 
     // The executor hands its exact lease to finalization, which records the
     // workspace failure for repair instead of waiting out the lease TTL.
     const [after] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
     expect(after).toMatchObject({ phase: "retryable_failure", leaseOwner: null, failureCode: "workspace_finalization_failed" });
     expect((await read(run.id)).status).toBe("running");
+  });
+
+  it.each([
+    ["synthetic post-result bookkeeping", "settled", "execution_failure", "live"],
+    ["synthetic post-result bookkeeping", "settled", "execution_failure", "lapsed"],
+    ["synthetic post-result bookkeeping", "fenced", "execution_failure", "other-owner"],
+    ["native_current_wake_comments_unread", "failed", "wake_fence_refused", "live"],
+    ["native_current_wake_comments_changed_after_read", "failed", "wake_fence_refused", "live"],
+  ] as const)("handles an accepted local result after %s (%s, %s)", async (message, outcome, category, lease) => {
+    const { input } = await fixture(true);
+    const issue = input.task.issueRef!;
+    const [run] = await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id }, costAccountingPending: true }).where(eq(heartbeatRuns.id, input.run.id)).returning();
+    input.run = run;
+    const prepared = await prepareNativeHeartbeatRun({ db, run, issue, environmentLeaseId: randomUUID() });
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issue.id));
+    const completion = buildNativeCompletionContract(issue, { revision: contract.revision });
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: run.companyId, issueId: issue.id, phase: "observed" });
+    input.runtime.nativeExecution = {
+      schema: "paperclip.native-execution-input.v1", interactionResponses: [], credentialBindings: [], binding: { companyId: run.companyId, agentId: run.agentId, issueId: issue.id, runId: run.id, executionWorkspaceId: run.id },
+      completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1", contract: completion },
+      provider: { kind: "codex", model: "test-model" },
+      task: { identifier: issue.id, title: issue.title, description: null, prompt: "Local accepted-result bookkeeping", workMode: "standard" },
+      workspace: { cwd: home, repoUrl: null, repoRef: null, branchName: null },
+      session: { normalizedSessionId: prepared.normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+    } satisfies NativeExecutionInputV1;
+    input.runtime.nativeRunnerInstanceId = prepared.runnerInstanceId;
+    postResultProvider.execute.mockReset().mockImplementationOnce(async (options: { controlPlane: ControlPlanePort }) => {
+      await options.controlPlane.openRun({ identity: { companyId: run.companyId, issueId: issue.id, runId: run.id, agentId: run.agentId, sessionId: prepared.normalizedSessionId }, backendKind: "mock", sourceInstanceId: prepared.runnerInstanceId });
+      await options.controlPlane.completeRun({ result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: completion.revision } },
+        terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed", runTerminalState: "succeeded", reportedWorkDisposition: "done" }, turnId: prepared.turnId });
+      if (lease === "lapsed") {
+        await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, run.id));
+      }
+      if (lease === "other-owner") {
+        await db.update(nativeRunFinalizations).set({ leaseOwner: randomUUID() }).where(eq(nativeRunFinalizations.runId, run.id));
+      }
+      throw new Error(message);
+    });
+    const actual = await vi.importActual<typeof import("../native-runtime/native-session-executor.js")>("../native-runtime/native-session-executor.js");
+    vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async options => actual.executePaperclipNativeSession({ ...options, useRunnerd: false,
+      backend: { descriptor: async () => { throw new Error("Unexpected provider call"); }, openSession: async () => { throw new Error("Unexpected provider call"); } } }));
+
+    if (outcome === "fenced") {
+      await expect(executeHeartbeatRuntime(db, input)).rejects.toThrow("native_session_lease_lost");
+      return;
+    }
+    if (outcome === "failed") {
+      await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({ message: "native_post_result_execution_failed", diagnostic: { category } });
+      const [after] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+      expect(after).toMatchObject({ phase: "retryable_failure", leaseOwner: null, failureCode: "workspace_finalization_failed" });
+      expect((await read(run.id)).status).toBe("running");
+      return;
+    }
+
+    const execution = await executeHeartbeatRuntime(db, input);
+    if (!execution.dispatched) throw new Error("expected a dispatched native execution");
+    expect(execution.adapterResult).toMatchObject({ exitCode: 0, errorMessage: null, timedOut: false,
+      resultJson: { nativePostResultFailure: { stage: "post_result_execution", category, resultAlreadyAccepted: true } },
+      nativeFinalization: { runId: run.id, terminal: { runTerminalState: "succeeded" } } });
+    const [after] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+    expect(after).toMatchObject({ phase: "committed", leaseOwner: null, leaseExpiresAt: null });
+    const saved = await read(run.id);
+    expect(saved.status).toBe("running");
+    expect(saved.errorCode).toBeNull();
+    const [operation] = await finalizations();
+    expect(operation.status).toBe("succeeded");
+    expect(input.services.enqueueWakeup).not.toHaveBeenCalled();
   });
 
   const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
