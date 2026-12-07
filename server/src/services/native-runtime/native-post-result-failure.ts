@@ -13,8 +13,22 @@ const NATIVE_POST_RESULT_FAILURE_STEPS: readonly NativePostResultFailureStep[] =
 ];
 
 export const NATIVE_POST_RESULT_FAILURE_CATEGORIES = [
-  "io_not_found", "io_permission_denied", "io_failure", "runner_settlement_incomplete", "database_contention", "execution_failure",
+  "io_not_found", "io_permission_denied", "io_failure", "runner_settlement_incomplete", "database_contention", "wake_fence_refused", "execution_failure",
 ] as const;
+
+/** Closed errors thrown by the current-wake comment fence. Exact messages only. */
+const WAKE_FENCE_REFUSAL_MESSAGES: ReadonlySet<string> = new Set([
+  "native_current_wake_comments_unread",
+  "native_current_wake_comments_changed_after_read",
+  "native_current_wake_comments_binding_changed",
+  "paperclip_current_wake_comments_already_complete",
+  "paperclip_current_wake_comments_binding_changed",
+  "paperclip_current_wake_comments_binding_not_authorized",
+  "paperclip_current_wake_comments_cursor_invalid",
+  "paperclip_current_wake_comments_cursor_out_of_order",
+  "paperclip_current_wake_comments_input_invalid",
+  "paperclip_current_wake_comments_snapshot_changed",
+]);
 
 export type NativePostResultFailureCategory = typeof NATIVE_POST_RESULT_FAILURE_CATEGORIES[number];
 
@@ -34,6 +48,19 @@ function closeUnrecoverable(error: unknown): boolean {
   return false;
 }
 
+function wakeFenceRefused(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  const visit = (current: unknown, depth: number): boolean => {
+    if (!current || typeof current !== "object" || depth >= 4 || seen.has(current)) return false;
+    seen.add(current);
+    const message = (current as { message?: unknown }).message;
+    if (typeof message === "string" && WAKE_FENCE_REFUSAL_MESSAGES.has(message)) return true;
+    if (current instanceof AggregateError && current.errors.some(item => visit(item, depth + 1))) return true;
+    return visit((current as { cause?: unknown }).cause, depth + 1);
+  };
+  return visit(error, 0);
+}
+
 /** Classify the execution error whose failure write an accepted result prevented. */
 export function nativePostResultFailureCategory(error: unknown): NativePostResultFailureCategory {
   const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
@@ -44,6 +71,9 @@ export function nativePostResultFailureCategory(error: unknown): NativePostResul
     // shutdown. This is not an ownership loss.
     : closeUnrecoverable(error) ? "runner_settlement_incomplete"
     : isTransientLockContention(error) ? "database_contention"
+    // Unread or stale wake comments are a real refusal. A generic bookkeeping
+    // error is not, and must not be labeled as one.
+    : wakeFenceRefused(error) ? "wake_fence_refused"
     : "execution_failure";
 }
 

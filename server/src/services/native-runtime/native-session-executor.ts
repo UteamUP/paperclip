@@ -13840,9 +13840,13 @@ async function executePaperclipNativeSessionAttempt(
           .then((rows) => rows[0] ?? null);
         if (!updated) {
           // Result acceptance intentionally prevents the failure transition.
-          // Diagnose that case only under the same still-current authority;
-          // stale or expired owners must retain the ordinary fencing error.
-          const [acceptedUnderCurrentAuthority] = await tx
+          // The same owner can already have stored that result after its lease
+          // lapsed. That is not a lost lease. This read does not lock the row,
+          // so a finalizer holding it cannot turn the accepted result into a
+          // lock error or a lost lease. A different owner still gets the
+          // fencing error. Contention on the earlier issue and lease locks is
+          // still retried by the surrounding transaction.
+          const [acceptedByThisOwner] = await tx
             .select({ runId: nativeRunFinalizations.runId })
             .from(nativeRunFinalizations)
             .innerJoin(nativeRunResults, and(
@@ -13862,13 +13866,10 @@ async function executePaperclipNativeSessionAttempt(
               eq(nativeRunFinalizations.controllerBootId, controller.bootId),
               eq(nativeRunFinalizations.controllerPid, controller.pid),
               eq(nativeRunFinalizations.controllerProcessStartedAt, controller.processStartedAt),
-              gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
               isNotNull(nativeRunFinalizations.resultId),
             ))
-            .for("update", { of: nativeRunFinalizations, noWait: true })
-            // A failed diagnostic read must retain the existing control error.
-            .catch(() => []);
-          if (acceptedUnderCurrentAuthority) throw new NativePostResultFailureError(error, postResultStep);
+            .limit(1);
+          if (acceptedByThisOwner) throw new NativePostResultFailureError(error, postResultStep);
           throw new Error("native_session_lease_lost");
         }
         const [runBeforeWrite] = await tx

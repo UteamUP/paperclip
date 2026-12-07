@@ -59,15 +59,27 @@ pnpm exec vitest run server/src/services/heartbeat/agent-status.test.ts server/s
 ### Native failures after result acceptance
 
 A live controller can encounter an error after the turn and its result are
-durable. If the same unexpired execution owner still holds that accepted
-result, the run log identifies the error as
+durable. If that same execution owner stored the accepted result, including
+after its lease lapsed, the run log identifies the error as
 `native_post_result_execution_failed` with a closed category and, when known,
-the step that failed. A stale owner still gets the lease fencing error.
-The diagnostic does not prove that workspace persistence succeeded.
+the step that failed. A different owner still gets the lease fencing error.
+That read does not lock the finalization row, so a finalizer holding the row
+cannot turn the accepted result into a lock error or `native_session_lease_lost`.
+Contention on the earlier issue and lease locks is still retried as database
+contention. The diagnostic does not prove that workspace persistence succeeded.
 
 The final wake-comment fence retries transient database lock conflicts by
 re-reading the binding and receipt. It does not retry unread or stale wake
-refusals. An already accepted result must not be reported as a pre-provider
+refusals. Those refusals are `wake_fence_refused`. A generic
+`execution_failure` after an accepted result, on a local workspace with no
+remote workspace authority, is settled even when that owner's lease has
+lapsed: the accepted result is finalized and the run is not marked
+`adapter_failed` or `native_session_lease_lost`. The closed diagnostic stays
+on the result. I/O failures, database contention, and wake-fence refusals stay
+failures. They do not enter this settlement, and the board-only
+`resume-workspace-finalization` route stays unchanged for them.
+
+An already accepted result must not be reported as a pre-provider
 bootstrap failure or automatically start a replacement provider turn. The
 workspace finalizer still requires its own ownership and persistence evidence.
 
