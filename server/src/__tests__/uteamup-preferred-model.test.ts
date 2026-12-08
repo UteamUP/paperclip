@@ -49,10 +49,14 @@ describe("uteamup-preferred-model", () => {
       });
     });
 
-    it("rejects unsupported or malformed preferredModel selections", () => {
+    it("rejects malformed preferredModel selections and accepts any non-empty provider/model pair", () => {
       expect(
-        validatePreferredModelContract({ preferredModel: { provider: "openai", model: "gpt-4o" } }).kind,
-      ).toBe("invalid");
+        validatePreferredModelContract({ preferredModel: { provider: "openai", model: "gpt-4o" } }),
+      ).toEqual({
+        kind: "selected",
+        provider: "openai",
+        model: "gpt-4o",
+      });
       expect(validatePreferredModelContract({ preferredModel: "openai/gpt-6.2-sol" }).kind).toBe("invalid");
       expect(validatePreferredModelContract({ preferredModel: [] }).kind).toBe("invalid");
       expect(validatePreferredModelContract({ preferredModel: { provider: "openai", model: "" } }).kind).toBe("invalid");

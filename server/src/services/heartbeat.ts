@@ -3026,11 +3026,11 @@ export function heartbeatService(
             actualProvider !== uteamupPreferredModel.provider ||
             actualModel !== uteamupPreferredModel.model
           ) {
-            const message = `Preferred model ${uteamupPreferredModel.provider}/${uteamupPreferredModel.model} is unavailable (resolved ${actualProvider ?? "none"}/${actualModel ?? "none"})`;
+            const message = `Preferred model ${uteamupPreferredModel.provider}/${uteamupPreferredModel.model} cannot run on this adapter (resolved ${actualProvider ?? "none"}/${actualModel ?? "none"}); falling back to default.`;
             await appendRunEvent(run, {
               eventType: "lifecycle",
               stream: "system",
-              level: "error",
+              level: "warn",
               message,
               payload: {
                 taskId: issueId,
@@ -3039,26 +3039,34 @@ export function heartbeatService(
                 requestedModel: uteamupPreferredModel.model,
                 actualProvider,
                 actualModel,
-                outcome: "failed",
+                outcome: "fallback",
               },
             });
-            throw new PreferredModelFailure("preferred_model_unavailable", message);
+            if (issueId) {
+              await db.insert(issueComments).values({
+                companyId: agent.companyId,
+                issueId,
+                authorAgentId: agent.id,
+                body: message,
+              });
+            }
+          } else {
+            await appendRunEvent(run, {
+              eventType: "lifecycle",
+              stream: "system",
+              level: "info",
+              message: "Applied UteamUP preferredModel for run",
+              payload: {
+                taskId: issueId,
+                runId: run.id,
+                requestedProvider: uteamupPreferredModel.provider,
+                requestedModel: uteamupPreferredModel.model,
+                actualProvider,
+                actualModel,
+                outcome: "matched",
+              },
+            });
           }
-          await appendRunEvent(run, {
-            eventType: "lifecycle",
-            stream: "system",
-            level: "info",
-            message: "Applied UteamUP preferredModel for run",
-            payload: {
-              taskId: issueId,
-              runId: run.id,
-              requestedProvider: uteamupPreferredModel.provider,
-              requestedModel: uteamupPreferredModel.model,
-              actualProvider,
-              actualModel,
-              outcome: "matched",
-            },
-          });
         }
         const selection = await timePreparation("environment_selection", () => selectHeartbeatEnvironment(db, {
           run, agent,
