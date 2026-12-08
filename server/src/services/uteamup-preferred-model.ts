@@ -13,7 +13,7 @@ export type SupportedUteamupPreferredModel = (typeof SUPPORTED_UTEAMUP_PREFERRED
 export type UteamupPreferredModelResolution =
   | { kind: "none" }
   | { kind: "clear" }
-  | { kind: "selected"; provider: SupportedUteamupPreferredModel["provider"]; model: SupportedUteamupPreferredModel["model"] }
+  | { kind: "selected"; provider: string; model: string }
   | { kind: "invalid"; reason: string }
   | { kind: "read_error"; reason: string };
 
@@ -44,16 +44,7 @@ export function validatePreferredModelContract(report: Record<string, unknown>):
   if (!provider || !model) {
     return { kind: "invalid", reason: "preferredModel requires non-empty provider and model" };
   }
-  const matched = SUPPORTED_UTEAMUP_PREFERRED_MODELS.find(
-    (entry) => entry.provider === provider && entry.model === model,
-  );
-  if (!matched) {
-    return {
-      kind: "invalid",
-      reason: `Unsupported preferredModel selection: ${provider}/${model}`,
-    };
-  }
-  return { kind: "selected", provider: matched.provider, model: matched.model };
+  return { kind: "selected", provider, model };
 }
 
 export type PreferredModelFailureCode =
